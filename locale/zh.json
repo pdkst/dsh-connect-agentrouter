@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "AgentRouter 连接器",
+    "description": "登录 AgentRouter 领取每日额度，自动获取模型 Key 并把它接进 DSH 的模型选择；模型请求失败会自动重试 5 次。"
+  }
+}

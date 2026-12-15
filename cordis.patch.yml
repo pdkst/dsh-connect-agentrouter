@@ -1,0 +1,7 @@
+# dsh-connect-agentrouter 的组件插入补丁。
+#
+# 只插一个 Host 半区组件（lib/index.js）；Client 半区由 package.json 的
+# dsh.client 声明，DSH 会自己加载 client.js。
+- insert:
+    - id: dsh-connect-agentrouter
+      name: dsh-connect-agentrouter

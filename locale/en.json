@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "AgentRouter Connector",
+    "description": "Sign in to AgentRouter for daily credit, fetch a model API key automatically, and bring its models into DSH's model picker. Failed model requests are retried up to 5 times."
+  }
+}
