@@ -90,6 +90,18 @@ console.log('\n[1] 配置归一化')
   check('非法 tickMinutes 回落', config.tickMinutes === 5, config.tickMinutes)
   check('fallbackModels 过滤非字符串与空串', config.fallbackModels.length === 1, config.fallbackModels)
   check('产生了警告', warnings.length === 2, warnings)
+
+  const uaDefaults = normalizeConfig({})
+  check('UA 默认预设是 Claude Code', uaDefaults.userAgent === 'claude-code' && uaDefaults.proxyUserAgent === 'claude-cli/2.0.1 (external, cli)', uaDefaults)
+  check('思考等级默认留空', uaDefaults.reasoningEffort === '', uaDefaults.reasoningEffort)
+  const uaCustom = normalizeConfig({ userAgent: 'custom', customUserAgent: '  VendorTest/1.0  ', reasoningEffort: 'xhigh' })
+  check('可保存自定义 UA 与默认思考等级', uaCustom.userAgent === 'custom' && uaCustom.proxyUserAgent === 'VendorTest/1.0' && uaCustom.reasoningEffort === 'xhigh', uaCustom)
+  const uaLegacy = normalizeConfig({ proxyUserAgent: 'LegacyClient/9 (custom)' })
+  check('旧 proxyUserAgent 迁成自定义预设', uaLegacy.userAgent === 'custom' && uaLegacy.customUserAgent === 'LegacyClient/9 (custom)', uaLegacy)
+  const uaDirect = normalizeConfig({ userAgent: 'deepseek-harness' })
+  check('直连预设没有转发 UA', uaDirect.userAgent === 'deepseek-harness' && uaDirect.proxyUserAgent === '', uaDirect)
+  const uaBad = normalizeConfig({ userAgent: 'not-a-preset', reasoningEffort: 'extreme' })
+  check('非法 UA / 思考等级回落默认', uaBad.userAgent === 'claude-code' && uaBad.reasoningEffort === '', uaBad)
 }
 
 // ── 2. 服务启动：目录 + 供应商 + 转发 ────────────────────────────
@@ -107,6 +119,8 @@ check('profile.api 是 openai-completions', profile.api === 'openai-completions'
 check('profile.apiKeyEnv 与配置一致', profile.apiKeyEnv === 'AGENTROUTER_API_KEY', profile.apiKeyEnv)
 check('profile.models 与站点目录同数量', profile.models.length === service.pricing.length, profile.models.length)
 check('模型 id 与站点一致', profile.models.map(m => m.id).sort().join() === service.pricing.map(m => m.id).sort().join())
+check('模型都声明可选思考等级', profile.models.every(m => m.reasoningEfforts?.off === null && m.reasoningEfforts?.xhigh === 'xhigh'), profile.models[0]?.reasoningEfforts)
+check('未设默认时 profile 不带 reasoning', !Object.hasOwn(profile, 'reasoning'))
 
 // ── 3. 状态快照 ──────────────────────────────────────────────────
 console.log('\n[3] 状态快照')
@@ -117,6 +131,11 @@ console.log('\n[3] 状态快照')
   check('今日未签到', state.checkedInToday === false)
   check('provider.registered 为 true', state.provider.registered === true)
   check('凭据服务可用', state.credentialAvailable === true)
+  check('模型状态每 5 分钟自动刷新', state.modelStatusRefresh?.intervalMinutes === 5 && service.modelStatusTimer !== undefined, state.modelStatusRefresh)
+  const statusWaitMs = Date.parse(state.modelStatusRefresh?.nextAt ?? '') - Date.now()
+  check('模型状态下一轮排期在 5 分钟内', Number.isFinite(statusWaitMs) && statusWaitMs > 0 && statusWaitMs <= 5 * 60_000, state.modelStatusRefresh)
+  check('state 给出 23 个 UA 预设及直连项', state.userAgentPresets?.length === 23 && state.userAgentPresets.some(item => item.id === 'deepseek-harness'), state.userAgentPresets)
+  check('思考等级首项是不设置', state.reasoningEffortLevels?.[0] === '' && state.reasoningEffortLevels.includes('xhigh'), state.reasoningEffortLevels)
 }
 
 // ── 4. 无账号时签到应给出可操作错误 ──────────────────────────────
@@ -172,30 +191,46 @@ console.log('\n[6] 真签到（假账号）')
 console.log('\n[7] 调度判断')
 {
   const now = new Date()
-  // 先清掉第 6 步留下的「今天失败过」记录，否则「无记录」这一条测的不是无记录。
-  service.store.state.lastResult = null
-  service.store.state.lastAttemptDate = ''
-  service.store.state.lastSuccessDate = ''
+  // 第 6 步已经把账号删了。这里只要一条账号池元数据来测调度判断，不需要凭据。
+  service.store.addAccountMeta({
+    id: 'ascheduling',
+    username: 'sched-test',
+    enabled: true,
+    addedAt: new Date().toISOString(),
+    lastAttemptDate: '',
+    lastSuccessDate: '',
+    lastResult: null,
+    balance: null,
+    history: [],
+  })
+  const account = service.store.findAccount('ascheduling')
 
   // 无记录 → 该尝试
-  check('无记录时该尝试', service.shouldAttempt(now) === true)
+  check('无记录时该尝试', service.shouldAttempt(now, account.id) === true)
 
   // 记录今天成功 → 不该再试
   const todayKey = (await import('../lib/store.js')).localDateKey(now, config.timeZone)
-  service.store.state.lastSuccessDate = todayKey
-  service.store.state.lastAttemptDate = todayKey
-  check('今天已成功则跳过', service.shouldAttempt(now) === false)
-  service.store.state.lastSuccessDate = ''
+  account.lastSuccessDate = todayKey
+  account.lastAttemptDate = todayKey
+  check('今天已成功则跳过', service.shouldAttempt(now, account.id) === false)
+  account.lastSuccessDate = ''
 
   // 今天失败过且未到重试间隔 → 不该试
-  service.store.state.lastAttemptDate = ''
-  service.store.state.lastResult = { at: new Date().toISOString(), date: todayKey, ok: false }
-  check('失败未到重试间隔则跳过', service.shouldAttempt(now) === false)
+  account.lastAttemptDate = ''
+  account.lastResult = { at: new Date().toISOString(), date: todayKey, ok: false }
+  check('失败未到重试间隔则跳过', service.shouldAttempt(now, account.id) === false)
 
   // 把上次尝试时间推到很久以前 → 该重试
-  service.store.state.lastResult.at = new Date(Date.now() - 3 * 3600_000).toISOString()
-  check('超过重试间隔则重试', service.shouldAttempt(now) === true)
-  service.store.state.lastResult = null
+  account.lastResult.at = new Date(Date.now() - 3 * 3600_000).toISOString()
+  check('超过重试间隔则重试', service.shouldAttempt(now, account.id) === true)
+
+  // 不参与自动签到的账号，即使今天没签过也不自动尝试。
+  account.lastResult = null
+  account.enabled = false
+  check('未勾选自动签到的账号跳过', service.shouldAttempt(now, account.id) === false)
+
+  service.store.removeAccountMeta(account.id)
+  check('调度测试账号已清掉', service.store.state.accounts.length === 0, service.store.state.accounts.length)
 }
 
 // ── 8. RPC 路由 ──────────────────────────────────────────────────
@@ -296,10 +331,11 @@ console.log('\n[10] 转发重试')
     return proxy
   }
 
-  const callProxy = (proxy) => fetch(`${proxy.baseURL}/chat/completions`, {
+  const callProxy = (proxy, init = {}) => fetch(`${proxy.baseURL}/chat/completions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer sk-upstream-test' },
     body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: 'hi' }] }),
+    ...init,
   })
 
   // 10a：前两次 429，第三次成功。
@@ -370,6 +406,194 @@ console.log('\n[10] 转发重试')
     await proxy.stop()
     await upstream.close()
   }
+
+  // —— SSE 收尾兼容：AgentRouter 的纯文本流常常只发 `data: [DONE]`，没有
+  // finish_reason（pi-ai 因此报 Stream ended without finish_reason，DSH 重试）。
+  // 下面这组假上游按「第几次请求」返回不同的 SSE 分片脚本。
+  const startSseUpstream = async (scriptForAttempt) => {
+    const hits = { count: 0 }
+    const server = createServer((req, res) => {
+      req.resume()
+      hits.count += 1
+      const attempt = hits.count
+      const script = scriptForAttempt(attempt)
+      if (script === undefined) {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end('{"error":{"message":"no script"}}')
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+      void (async () => {
+        for (const piece of script) {
+          res.write(piece)
+          await new Promise(resolve => setTimeout(resolve, 1))
+        }
+        res.end()
+      })()
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    return {
+      baseUrl: `http://127.0.0.1:${server.address().port}`,
+      hits,
+      close: () => new Promise(resolve => server.close(resolve)),
+    }
+  }
+
+  const sseChunk = (delta, extra = {}) => `data: ${JSON.stringify({
+    id: 'chatcmpl-test',
+    object: 'chat.completion.chunk',
+    created: 1700000000,
+    model: 'deepseek-test',
+    choices: [{ index: 0, delta, ...extra }],
+  })}\n\n`
+  const textStream = (text) => [
+    sseChunk({ role: 'assistant', content: '' }),
+    sseChunk({ content: text }),
+    'data: [DONE]\n\n',
+  ]
+  const splitPieces = (whole, size = 17) => {
+    const pieces = []
+    for (let i = 0; i < whole.length; i += size) pieces.push(whole.slice(i, i + size))
+    return pieces
+  }
+  // 整条 SSE 和 EOF 在同一个包里到达（res.end(whole)）。firstChunk 里 pause
+  // 之后，end 可能在新监听挂上前就已发出，专门用来盯 readSsePrefix 的收尾。
+  const startOneShotSseUpstream = async (whole) => {
+    const hits = { count: 0 }
+    const server = createServer((req, res) => {
+      req.resume()
+      hits.count += 1
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+      res.end(whole)
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    return {
+      baseUrl: `http://127.0.0.1:${server.address().port}`,
+      hits,
+      close: () => new Promise(resolve => server.close(resolve)),
+    }
+  }
+
+  // 10f：正常文本流把缺的 finish_reason 补上（顺便验证按行缓冲，跨 chunk 也能拼对）。
+  {
+    const whole = textStream('你好，世界').join('')
+    const upstream = await startSseUpstream(() => splitPieces(whole))
+    const proxy = await makeProxy(upstream)
+    const res = await callProxy(proxy)
+    const text = await res.text()
+    const terminal = text.split('\n').filter(line => line.startsWith('data: '))
+      .map(line => line.slice(6)).filter(p => p !== '[DONE]').map(p => JSON.parse(p))
+      .filter(chunk => chunk.choices?.some(choice => choice.finish_reason === 'stop'))
+    check('缺 finish_reason 的流补上 stop 收尾块', terminal.length === 1, text)
+    check('补发的块带完整 chunk 字段', terminal[0]?.id === 'chatcmpl-test' && terminal[0]?.model === 'deepseek-test', terminal[0])
+    check('补发块位于 [DONE] 之前', text.indexOf('"finish_reason":"stop"') < text.indexOf('[DONE]'), text)
+    check('原内容保持完整', text.includes('你好，世界'), text)
+    check('补发只发生一次（跨 chunk 不漏不重）', (text.match(/"finish_reason":"stop"/g) ?? []).length === 1, text)
+    check('未重试', upstream.hits.count === 1 && proxy.stats.retries === 0, upstream.hits.count)
+    await proxy.stop()
+    await upstream.close()
+  }
+
+  // 10g：上游已经发过 finish_reason 的流必须一个字节都不改。
+  {
+    const original = [
+      sseChunk({ role: 'assistant', content: '' }),
+      sseChunk({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'x', arguments: '{}' } }] }),
+      sseChunk({}, { finish_reason: 'tool_calls' }),
+      'data: [DONE]\n\n',
+    ].join('')
+    const upstream = await startSseUpstream(() => [original])
+    const proxy = await makeProxy(upstream)
+    const res = await callProxy(proxy)
+    const text = await res.text()
+    check('已有 finish_reason 的流原样直通', text === original, text.slice(-200))
+    check('没有额外重试', upstream.hits.count === 1, upstream.hits.count)
+    await proxy.stop()
+    await upstream.close()
+  }
+
+  // 10h：AgentRouter 带 stream_options 时的典型空流：只有零 usage + [DONE]。
+  // 代理应在写响应头之前就把它当失败重试，客户端最终只看到重试后的正常内容。
+  {
+    const empty = `data: ${JSON.stringify({
+      id: 'chatcmpl-empty', object: 'chat.completion.chunk', created: 1700000000, model: 'deepseek-test',
+      choices: [],
+      usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    })}\n\ndata: [DONE]\n\n`
+    // 第一次是空流，第二次是正常（但仍无 finish_reason）的文本流。
+    const upstream = await startSseUpstream(n => (n === 1 ? [empty] : textStream('重试后的回答')))
+    const proxy = await makeProxy(upstream)
+    const res = await callProxy(proxy)
+    const text = await res.text()
+    check('空流在代理内重试，上游被调用 2 次', upstream.hits.count === 2, upstream.hits.count)
+    check('客户端看到重试后的内容', res.status === 200 && text.includes('重试后的回答'), text.slice(0, 200))
+    check('客户端没看到空流的 usage 块', !text.includes('chatcmpl-empty'), text.slice(0, 200))
+    check('重试后也补齐 finish_reason', text.includes('"finish_reason":"stop"'), text.slice(-200))
+    check('stats 记录到一次重试', proxy.stats.retries === 1, proxy.stats)
+    await proxy.stop()
+    await upstream.close()
+  }
+
+  // 10i：流里有内容但没等到 [DONE] 就结束——不补 finish_reason，也不重试，
+  // 让 DSH 继续看见真正的中断，不能把截断伪装成正常完成。
+  {
+    const truncated = [sseChunk({ role: 'assistant', content: '' }), sseChunk({ content: '说到一半' })].join('')
+    const upstream = await startSseUpstream(() => [truncated])
+    const proxy = await makeProxy(upstream)
+    const res = await callProxy(proxy)
+    const text = await res.text()
+    check('没有 [DONE] 的流不补 finish_reason', !text.includes('finish_reason'), text.slice(-200))
+    check('截断流不触发代理重试', upstream.hits.count === 1 && proxy.stats.retries === 0, upstream.hits.count)
+    await proxy.stop()
+    await upstream.close()
+  }
+
+  // 10j：一直被空流拒付 → 重试耗尽时给出可读的原因（而不是空响应正常结束）。
+  {
+    const pureUsage = `data: ${JSON.stringify({
+      id: 'chatcmpl-empty', object: 'chat.completion.chunk', created: 1700000000, model: 'deepseek-test',
+      choices: [], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    })}\n\ndata: [DONE]\n\n`
+    const upstream = await startSseUpstream(() => [pureUsage])
+    const proxy = await makeProxy(upstream)
+    const res = await callProxy(proxy)
+    const body = await res.json()
+    check('一直空流时重试耗尽返回 502', res.status === 502, res.status)
+    check('空流耗尽共尝试 6 次', upstream.hits.count === 6, upstream.hits.count)
+    check('耗尽消息说明最后一次是空响应', /空响应/.test(body?.error?.message ?? ''), body?.error?.message)
+    check('空流耗尽错误码正确', body?.error?.code === 'AGENTROUTER_RETRY_EXHAUSTED', body?.error?.code)
+    await proxy.stop()
+    await upstream.close()
+  }
+
+  // 10k：整条 SSE 在同一包里写完（data + EOF），暂停过的流会错过 end。
+  // 必须仍能正常收尾：有内容就补 finish_reason，全是空流就照常重试耗尽。
+  {
+    const whole = textStream('一次写完的回答').join('')
+    const upstream = await startOneShotSseUpstream(whole)
+    const proxy = await makeProxy(upstream)
+    const res = await callProxy(proxy, { signal: AbortSignal.timeout(5000) })
+    const text = await res.text()
+    check('整包 SSE 能正常收尾不挂起', res.status === 200 && text.includes('一次写完的回答'), text.slice(0, 200))
+    check('整包 SSE 也补上 finish_reason', text.includes('"finish_reason":"stop"'), text.slice(-200))
+    check('整包 SSE 未触发重试', upstream.hits.count === 1 && proxy.stats.retries === 0, upstream.hits.count)
+    await proxy.stop()
+    await upstream.close()
+  }
+  {
+    const pureUsage = `data: ${JSON.stringify({
+      id: 'chatcmpl-empty', object: 'chat.completion.chunk', created: 1700000000, model: 'deepseek-test',
+      choices: [], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    })}\n\ndata: [DONE]\n\n`
+    const upstream = await startOneShotSseUpstream(pureUsage)
+    const proxy = await makeProxy(upstream)
+    const res = await callProxy(proxy, { signal: AbortSignal.timeout(5000) })
+    const body = await res.json()
+    check('整包空流也能按重试耗尽返回 502', res.status === 502, res.status)
+    check('整包空流共尝试 6 次', upstream.hits.count === 6, upstream.hits.count)
+    await proxy.stop()
+    await upstream.close()
+  }
 }
 
 // ── 11. 自动获取模型 Key（假站点） ───────────────────────────────
@@ -393,6 +617,8 @@ console.log('\n[11] 自动获取模型 Key')
     probeOk: true,
     /** 记录令牌接口最近一次收到的鉴权头，用来断言「cookie + 用户 id 成对下发」。 */
     lastTokenAuth: null,
+    /** 模型状态接口被调用的次数。 */
+    modelStatusCalls: 0,
   }
   // 真实站点用两个独立的 Set-Cookie 头发 cookie（WAF 的 acw_tc + 登录态 session）。
   const SESSION_COOKIES = ['acw_tc=waf-1; Path=/; HttpOnly', 'session=sess-42; Path=/; HttpOnly']
@@ -453,6 +679,38 @@ console.log('\n[11] 自动获取模型 Key')
         data: { id: 42, username: 'demo', quota: site.selfQuota, used_quota: 0, group: 'default', checked_in: true },
       })
     }
+    // 站点「模型状态」页（/console/model-status）的数据源，同样要求会话 cookie + 用户 id。
+    if (url.pathname === '/api/user/model-status') {
+      site.modelStatusCalls += 1
+      if (!authed()) {
+        return json({ success: false, message: '无权进行此操作，未登录且未提供 access token' }, 401)
+      }
+      return json({
+        success: true,
+        data: {
+          generated_at: '2026-12-17T05:00:00Z',
+          window_hours: 24,
+          bucket_seconds: 1200,
+          banner: { level: 'ok', text: '' },
+          tiles: { success_rate_24h: 99.5, models_up: 1, models_total: 1 },
+          models: [
+            {
+              name: 'm1',
+              apis: ['/v1/chat/completions'],
+              status: 'operational',
+              current_tier: 'ok',
+              success_rate_24h: 99.5,
+              ttft_p90_ms_24h: 800,
+              avg_latency_ms: 600,
+              heartbeat: ['ok', 'ok', 'warn'],
+              heartbeat_start: 1700000000,
+            },
+            // 站点偶尔会带一条没有名字的占位项：不能渲染成空行。
+            { name: '   ', status: 'down' },
+          ],
+        },
+      })
+    }
     if (url.pathname === '/v1/models') {
       return site.probeOk
         ? json({ data: [{ id: 'm1' }] })
@@ -481,7 +739,8 @@ console.log('\n[11] 自动获取模型 Key')
 
   try {
     await service.saveAccount({ username: 'demo@example.com', password: 'p1' })
-    const keyRef = service.config.apiKeyRef
+    // 模型 Key 按账号分开存：当前账号的引用是 <base>_<ACCOUNT_ID>，不再是全局那一个。
+    const keyRef = service.keyRefOf(service.store.state.activeAccountId)
 
     // 11a：签到顺带把模型 Key 准备好。
     const first = await service.checkIn({ trigger: 'manual' })
@@ -508,13 +767,14 @@ console.log('\n[11] 自动获取模型 Key')
 
     // 11b2：旧版本快照（脱敏的 0，没有 unknown 字段）不能拿来当「上次余额」。
     // 拿它和真实余额比会凭空得出「额度已到账」——第一次读到真实余额时就是这么误报的。
-    service.store.state.balance = { quota: 0, balance: 0, usedQuota: 0, currency: 'USD', at: new Date().toISOString() }
+    const poolAccount = service.store.findAccount(service.store.state.activeAccountId)
+    poolAccount.balance = { quota: 0, balance: 0, usedQuota: 0, currency: 'USD', at: new Date().toISOString() }
     const legacy = await service.checkIn({ trigger: 'manual' })
     check('旧快照不算余额增加', /到账/.test(legacy.message) === false, legacy.message)
     check('旧快照时仍承认签到', legacy.credited === true, legacy.credited)
 
     // 反过来：上次也是真实余额，这次涨了就敢说到账。
-    service.store.state.balance = { quota: site.selfQuota - 500000, balance: (site.selfQuota - 500000) / 500000, unknown: false, currency: 'USD', at: new Date().toISOString() }
+    poolAccount.balance = { quota: site.selfQuota - 500000, balance: (site.selfQuota - 500000) / 500000, unknown: false, currency: 'USD', at: new Date().toISOString() }
     const grown = await service.checkIn({ trigger: 'manual' })
     check('真实余额上涨判定为到账', /额度已到账/.test(grown.message), grown.message)
 
@@ -564,11 +824,209 @@ console.log('\n[11] 自动获取模型 Key')
     check('没有会话时签到仍算成功', noCookie.ok === true, noCookie.message)
     check('没有会话时取 Key 失败但给提示', noCookie.apiKey?.ok === false && /会话/.test(noCookie.apiKey?.message ?? ''), noCookie.apiKey)
     site.noSession = false
+
+    // 11i：模型状态（站点 /console/model-status 页的数据源）。
+    await service.checkIn({ trigger: 'manual' })
+    check('签到登录顺手带回模型状态', (await service.state()).modelStatus?.models?.length === 1)
+    const statusAfterLogin = (await service.state()).modelStatus
+    check('模型状态只留站点口径字段', statusAfterLogin?.models?.length === 1 && statusAfterLogin.models[0].successRate24h === 99.5, statusAfterLogin?.models)
+    check('心跳起始时间按秒解析', statusAfterLogin?.models?.[0]?.heartbeatStart === 1700000000, statusAfterLogin?.models?.[0]?.heartbeatStart)
+    check('模型状态带站点生成时间', statusAfterLogin?.generatedAt === '2026-12-17T05:00:00.000Z', statusAfterLogin?.generatedAt)
+    const loginsBeforeStatus = site.logins
+    const refreshedStatus = await service.refreshModelStatus()
+    check('刷新模型状态复用登录会话', site.logins === loginsBeforeStatus, `${loginsBeforeStatus} → ${site.logins}`)
+    check('刷新后快照带读取时间', typeof refreshedStatus.at === 'string' && refreshedStatus.models.length === 1, refreshedStatus.at)
+    check('state 用的是最新快照', (await service.state()).modelStatus?.at === refreshedStatus.at)
+    check('模型状态已落盘', service.store.state.modelStatus?.models?.length === 1, service.store.state.modelStatus?.models?.length)
+
+    // 11j：账号池
+    const firstAccountId = service.store.state.activeAccountId
+    const added = await service.addAccount({ username: 'pool2@example.com', password: 'p2' })
+    check('新增账号返回 id', typeof added.id === 'string' && added.id !== firstAccountId, added)
+    check('账号池有两个账号', (await service.state()).accounts.length === 2)
+    check('新账号凭据独立', (await service.readAccount(added.id))?.username === 'pool2@example.com')
+    check('新增账号不抢当前账号', service.store.state.activeAccountId === firstAccountId)
+
+    let duplicate = false
+    try { await service.addAccount({ username: 'POOL2@example.com', password: 'x' }) } catch (error) { duplicate = /已经在账号池/.test(String(error?.message)) }
+    check('重复用户名被拒绝（不区分大小写）', duplicate === true)
+
+    let renameDuplicate = false
+    try { await service.saveAccount({ id: added.id, username: 'demo@example.com', password: '' }) } catch (error) { renameDuplicate = /已经在账号池/.test(String(error?.message)) }
+    check('编辑成已有用户名被拒绝', renameDuplicate === true)
+
+    await service.saveAccount({ id: added.id, username: 'pool2b@example.com', password: '' })
+    check('按 id 改用户名保留旧密码', (await service.readAccount(added.id))?.password === 'p2')
+
+    await service.setActiveAccount({ id: added.id })
+    check('切换当前账号', (await service.state()).activeAccountId === added.id)
+    check('切换后顶层 account 跟着变', (await service.state()).account?.username === 'pool2b@example.com')
+    let badSwitch = false
+    try { await service.setActiveAccount({ id: 'anope' }) } catch { badSwitch = true }
+    check('切换到不存在的账号报错', badSwitch === true)
+
+    // 模型 Key 按账号独立保存：同一时间各存各的，清一个不影响另一个。
+    const firstKeyBefore = await service.readApiKey(firstAccountId)
+    check('第一个账号已有模型 Key', typeof firstKeyBefore === 'string' && firstKeyBefore.length > 0)
+    await service.saveApiKey({ accountId: added.id, apiKey: '  sk-pool2-manual-123456  ' })
+    check('按 accountId 保存模型 Key 并去空白', (await service.readApiKey(added.id)) === 'sk-pool2-manual-123456', '已隐藏')
+    check('各账号使用不同的凭据引用', service.keyRefOf(firstAccountId) !== service.keyRefOf(added.id), '引用名不同')
+    check('新账号的 Key 不覆盖旧账号', (await service.readApiKey(firstAccountId)) === firstKeyBefore, '已隐藏')
+    const keyIsolationState = await service.state()
+    check('当前账号 Key 跟随 activeAccountId', keyIsolationState.apiKey?.accountId === added.id && keyIsolationState.apiKey?.preview === 'sk-pool…3456', keyIsolationState.apiKey)
+    check('账号卡只展示各自的 Key 掩码', keyIsolationState.accounts.find(account => account.id === added.id)?.apiKey?.preview === 'sk-pool…3456' && keyIsolationState.accounts.find(account => account.id === firstAccountId)?.apiKey?.preview !== 'sk-pool…3456', keyIsolationState.accounts.map(account => account.apiKey))
+    await service.saveApiKey({ accountId: firstAccountId, apiKey: 'sk-first-manual-654321' })
+    check('两个账号同时保留各自的 Key', (await service.readApiKey(firstAccountId)) === 'sk-first-manual-654321' && (await service.readApiKey(added.id)) === 'sk-pool2-manual-123456', '已隐藏')
+    await service.clearApiKey({ accountId: added.id })
+    check('清掉指定账号的 Key', (await service.readApiKey(added.id)) === undefined)
+    check('清 Key 不影响另一个账号', (await service.readApiKey(firstAccountId)) === 'sk-first-manual-654321', '已隐藏')
+    check('清 Key 后当前账号状态为空', (await service.state()).apiKey === null)
+    await service.saveApiKey({ accountId: added.id, apiKey: 'sk-pool2-delete-me' })
+    check('已为待删除账号写入独立 Key', (await credentials.resolve(service.keyRefOf(added.id)))?.value === 'sk-pool2-delete-me', '已隐藏')
+
+    await service.setAccountEnabled({ id: added.id, enabled: false })
+    check('参与自动签到开关已保存', service.store.findAccount(added.id).enabled === false)
+    const batch = await service.checkInAll()
+    check('批量签到跳过未勾选账号', batch.results.length === 1 && batch.results[0].accountId === firstAccountId, batch.results.map(r => r.accountId))
+    check('批量签到带回最新状态', typeof batch.state?.activeAccountId === 'string')
+
+    // 余额刷新：会话还新鲜时不该再登录一次。
+    await service.setActiveAccount({ id: firstAccountId })
+    const loginsBeforeBalance = site.logins
+    site.selfQuota = 2500000
+    const balanceRefresh = await service.refreshBalance()
+    check('刷新余额成功', balanceRefresh.ok === true, balanceRefresh)
+    check('刷新余额复用登录态', site.logins === loginsBeforeBalance, `${loginsBeforeBalance} → ${site.logins}`)
+    check('刷新余额写进当前账号', service.store.findAccount(firstAccountId).balance?.balance === 5, service.store.findAccount(firstAccountId).balance)
+    check('其它账号余额不受影响', service.store.findAccount(added.id).balance === null)
+
+    // 会话被清掉后刷新余额：登录一次（登录即签到）再读余额。
+    service.sessions.delete(added.id)
+    site.selfQuota = 3000000
+    const viaLogin = await service.refreshBalance({ accountId: added.id })
+    check('无会话时刷新余额自动登录', viaLogin.ok === true && viaLogin.viaLogin === true, viaLogin)
+    check('自动登录后余额是真实值', service.store.findAccount(added.id).balance?.balance === 6, service.store.findAccount(added.id).balance)
+
+    await service.setAccountEnabled({ id: added.id, enabled: true })
+    site.selfQuota = 3500000
+    const allBalances = await service.refreshBalance({ all: true })
+    check('批量刷新余额覆盖两个账号', allBalances.results.length === 2, allBalances.results.length)
+
+    // 11k：刷新节奏设置
+    const defaults = (await service.state()).settings
+    check('默认余额刷新 3 分钟', defaults.balanceRefreshMinutes === 3, defaults)
+    check('默认模型刷新 5 小时', defaults.modelRefreshHours === 5, defaults)
+    const savedSettings = await service.saveSettings({ balanceRefreshMinutes: 5, modelRefreshHours: 12 })
+    check('保存刷新节奏', savedSettings.settings.balanceRefreshMinutes === 5 && savedSettings.settings.modelRefreshHours === 12, savedSettings.settings)
+    check('设置写进状态文件', service.store.state.settings.balanceRefreshMinutes === 5 && service.store.state.settings.modelRefreshHours === 12, service.store.state.settings)
+    check('模型刷新定时器已重排', service.modelTimer !== undefined)
+    let badSetting = false
+    try { await service.saveSettings({ balanceRefreshMinutes: 0 }) } catch (error) { badSetting = /1–1440/.test(String(error?.message)) }
+    check('非法刷新间隔被拒绝', badSetting === true)
+    let emptySetting = false
+    try { await service.saveSettings({}) } catch { emptySetting = true }
+    check('空设置被拒绝', emptySetting === true)
+
+    const levels = (await service.state()).reasoningEffortLevels
+    check('思考等级选项含不设置与 off…max', levels?.[0] === '' && levels.includes('off') && levels.includes('xhigh') && levels.includes('max'), levels)
+    const tunedSettings = await service.saveSettings({ userAgent: 'custom', customUserAgent: '  VendorTest/1.0  ', reasoningEffort: 'xhigh' })
+    check('保存自定义 UA 与默认思考等级', tunedSettings.settings.userAgent === 'custom' && tunedSettings.settings.customUserAgent === 'VendorTest/1.0' && tunedSettings.settings.reasoningEffort === 'xhigh', tunedSettings.settings)
+    check('设置写进状态文件并去掉 UA 空白', service.store.state.settings.userAgent === 'custom' && service.store.state.settings.customUserAgent === 'VendorTest/1.0', service.store.state.settings)
+    const tunedProfile = providers.registrations.get('agentrouter')
+    check('profile 带上默认思考等级', tunedProfile?.reasoning === 'xhigh', tunedProfile?.reasoning)
+    check('profile 的模型声明可选思考等级', tunedProfile?.models?.every(model => model.reasoningEfforts?.off === null && model.reasoningEfforts?.xhigh === 'xhigh'), tunedProfile?.models?.[0]?.reasoningEfforts)
+
+    let badUa = false
+    try { await service.saveSettings({ userAgent: 'custom', customUserAgent: '   ' }) } catch (error) { badUa = /1–256/.test(String(error?.message)) }
+    check('空自定义 UA 被拒绝', badUa === true)
+    let badUaNewline = false
+    try { await service.saveSettings({ userAgent: 'custom', customUserAgent: 'Vendor/1.0\r\nX' }) } catch (error) { badUaNewline = /换行/.test(String(error?.message)) }
+    check('多行自定义 UA 被拒绝', badUaNewline === true)
+    let badPreset = false
+    try { await service.saveSettings({ userAgent: 'not-a-preset' }) } catch (error) { badPreset = /预设/.test(String(error?.message)) }
+    check('未知 UA 预设被拒绝', badPreset === true)
+    let badEffort = false
+    try { await service.saveSettings({ reasoningEffort: 'extreme' }) } catch (error) { badEffort = /思考等级/.test(String(error?.message)) }
+    check('未知思考等级被拒绝', badEffort === true)
+
+    await service.saveSettings({ userAgent: 'deepseek-harness' })
+    const directState = await service.state()
+    check('DeepSeek Harness 预设走直连', directState.provider.mode === 'direct' && !/127\.0\.0\.1/.test(directState.provider.baseURL ?? '') && directState.provider.baseURL?.endsWith('/v1') === true, directState.provider)
+    check('直连预设使用 DSH 自身 UA（不再写死）', directState.provider.userAgent === null && directState.provider.userAgentPreset === 'deepseek-harness', directState.provider)
+    check('切到直连后关闭回环转发', service.proxy === undefined)
+    await service.saveSettings({ userAgent: 'claude-code', reasoningEffort: '' })
+    const restoredProfile = providers.registrations.get('agentrouter')
+    check('切回预设恢复回环转发与默认思考', service.proxy !== undefined && /^http:\/\/127\.0\.0\.1/.test(restoredProfile?.baseURL ?? '') && !Object.hasOwn(restoredProfile ?? {}, 'reasoning'), restoredProfile?.baseURL)
+
+    await service.saveSettings({ balanceRefreshMinutes: 3, modelRefreshHours: 5 })
+
+    const poolState = await service.state()
+    check('state 带账号池', Array.isArray(poolState.accounts) && poolState.accounts.length === 2, poolState.accounts?.length)
+    check('state 只标记一个当前账号', poolState.accounts.filter(account => account.active).length === 1)
+    check('state 带模型下次刷新时间', typeof poolState.modelRefresh?.nextAt === 'string', poolState.modelRefresh)
+    check('账号卡带最新余额', poolState.accounts.find(account => account.id === added.id)?.balance?.balance === 7, poolState.accounts.find(account => account.id === added.id)?.balance)
+
+    await service.clearAccount({ id: added.id })
+    check('删除账号后池里只剩一个', (await service.state()).accounts.length === 1)
+    check('删除账号后凭据也删了', (await service.readAccount(added.id)) === undefined)
+    check('删除账号一并删掉它的模型 Key', (await credentials.resolve(service.keyRefOf(added.id))) === undefined)
+    check('删除账号不影响另一个账号的 Key', (await service.readApiKey(firstAccountId)) === 'sk-first-manual-654321', '已隐藏')
+
     await service.clearAccount()
     await service.clearApiKey()
   } finally {
     globalThis.fetch = realFetch
   }
+}
+
+// ── 11m. 旧版单账号状态迁移 ──────────────────────────────────────
+console.log('\n[11m] 旧版单账号状态迁移')
+{
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  const legacyHome = await mkdtemp(join(tmpdir(), 'agentrouter-legacy-'))
+  const legacyDir = join(legacyHome, 'connect-agentrouter')
+  await mkdir(legacyDir, { recursive: true })
+  await writeFile(join(legacyDir, 'state.json'), JSON.stringify({
+    version: 1,
+    lastAttemptDate: '2026-12-17',
+    lastSuccessDate: '2026-12-17',
+    lastResult: { at: '2026-12-17T06:14:03.655Z', ok: true },
+    balance: { quota: 517983352, balance: 1035.966704, unknown: false, currency: 'USD', at: '2026-12-17T06:14:03.655Z' },
+    history: [{ at: '2026-12-17T06:14:03.655Z', ok: true }, { at: '2026-12-16T06:14:03.655Z', ok: false }],
+    apiKeySource: 'auto',
+    apiKeyAt: '2026-12-15T03:40:05.593Z',
+    models: { at: '2026-12-17T05:00:00.000Z', items: [{ id: 'm1' }] },
+  }))
+  credentials.records.set('dsh-connect-agentrouter/account', {
+    kind: 'grant',
+    payload: { username: 'legacy@example.com', password: 'oldpw' },
+  })
+
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = legacyHome
+  const legacyService = new AgentRouterService(ctx, normalizeConfig({ enableProvider: false, enableCheckIn: false }))
+  process.env.DSH_HOME = previousHome
+
+  await legacyService.store.load()
+  await legacyService.migrateLegacyAccount()
+  const migrated = legacyService.store.state
+  check('旧账号已迁入账号池', migrated.accounts.length === 1 && migrated.accounts[0].username === 'legacy@example.com', migrated.accounts)
+  check('旧账号成为当前账号', migrated.activeAccountId === migrated.accounts[0].id)
+  check('旧历史搬迁到账号条目', migrated.accounts[0].history.length === 2 && migrated.accounts[0].history[0].ok === true)
+  check('旧余额搬迁到账号条目', migrated.accounts[0].balance?.balance === 1035.966704, migrated.accounts[0].balance)
+  check('旧日期搬迁到账号条目', migrated.accounts[0].lastSuccessDate === '2026-12-17', migrated.accounts[0].lastSuccessDate)
+  check('旧 Key 来源等全局字段保留', migrated.apiKeySource === 'auto' && migrated.apiKeyAt === '2026-12-15T03:40:05.593Z')
+  check('旧模型目录保留', migrated.models?.items?.[0]?.id === 'm1', migrated.models)
+  check('迁移后不再有顶层旧字段', migrated.balance === undefined && migrated.history === undefined)
+  const migratedId = migrated.accounts[0].id
+  check('旧凭据记录已删除', credentials.records.has('dsh-connect-agentrouter/account') === false)
+  const migratedRecord = credentials.records.get(`dsh-connect-agentrouter/account-${migratedId}`)
+  check('新凭据记录按账号分 key', migratedRecord?.kind === 'grant' && migratedRecord?.payload?.username === 'legacy@example.com', migratedRecord?.kind)
+  const migratedAccount = await legacyService.readAccount()
+  check('迁移后能读回账号密码', migratedAccount?.username === 'legacy@example.com' && migratedAccount?.password === 'oldpw', migratedAccount)
+
+  credentials.records.delete(`dsh-connect-agentrouter/account-${migratedId}`)
+  await legacyService.stop()
 }
 
 // ── 12. 关闭 ──────────────────────────────────────────────────────

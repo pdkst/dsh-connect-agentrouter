@@ -18,6 +18,7 @@ import { createRequire } from 'node:module'
 import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
+import { REASONING_EFFORT_LEVELS, USER_AGENT_PRESETS } from '../lib/config.js'
 
 /** 找一个含 react + react-dom + jsdom 的 node_modules 根。 */
 function findReactRoot() {
@@ -79,7 +80,82 @@ const FULL_STATE = {
   creditedToday: true,
   checkedInSource: 'data',
   account: { username: 'demo@example.com' },
-  apiKey: { preview: 'sk-abcd…mnop', source: 'auto', tokenName: 'dsh-connect-agentrouter', at: new Date().toISOString() },
+  activeAccountId: 'acc-1',
+  accountsTotal: 2,
+  // 账号池：一个当前账号（有签到记录与余额）+ 一个暂停自动签到的备用账号。
+  accounts: [
+    {
+      id: 'acc-1',
+      username: 'demo@example.com',
+      enabled: true,
+      active: true,
+      addedAt: new Date().toISOString(),
+      checkedInToday: true,
+      creditedToday: true,
+      lastSuccessDate: '2026-12-14',
+      lastResult: {
+        at: new Date().toISOString(),
+        date: '2026-12-14',
+        ok: true,
+        credited: true,
+        message: '签到成功，额度已到账',
+        balance: 1.2345,
+      },
+      balance: { quota: 617250, balance: 1.2345, usedQuota: 0, group: 'default', username: 'demo', at: new Date().toISOString() },
+      apiKey: {
+        preview: 'sk-abcd…mnop',
+        source: 'auto',
+        tokenName: 'dsh-connect-agentrouter',
+        tokenId: 'token-1',
+        at: new Date().toISOString(),
+      },
+      keySync: null,
+      history: [
+        { at: new Date().toISOString(), ok: true, message: '签到成功，额度已到账', balance: 1.2345 },
+      ],
+      historyCount: 1,
+    },
+    {
+      id: 'acc-2',
+      username: 'pool2@example.com',
+      enabled: false,
+      active: false,
+      addedAt: new Date().toISOString(),
+      checkedInToday: false,
+      creditedToday: false,
+      lastSuccessDate: '',
+      lastResult: null,
+      balance: null,
+      apiKey: null,
+      keySync: null,
+      history: [],
+      historyCount: 0,
+    },
+  ],
+  settings: {
+    balanceRefreshMinutes: 3,
+    modelRefreshHours: 5,
+    userAgent: 'claude-code',
+    customUserAgent: '',
+    reasoningEffort: '',
+  },
+  userAgentPresets: USER_AGENT_PRESETS.map(preset => ({ id: preset.id, label: preset.label })),
+  reasoningEffortLevels: REASONING_EFFORT_LEVELS,
+  modelRefresh: { hours: 5, lastAt: new Date().toISOString(), nextAt: new Date().toISOString() },
+  modelStatusRefresh: {
+    intervalMinutes: 5,
+    lastAt: new Date().toISOString(),
+    nextAt: new Date(Date.now() + 300000).toISOString(),
+  },
+  apiKey: {
+    preview: 'sk-abcd…mnop',
+    source: 'auto',
+    tokenName: 'dsh-connect-agentrouter',
+    at: new Date().toISOString(),
+    accountId: 'acc-1',
+    accountName: 'demo@example.com',
+    foreign: false,
+  },
   apiKeyAuto: { available: true, reason: '' },
   keySync: null,
   autoTokenName: 'dsh-connect-agentrouter',
@@ -102,6 +178,39 @@ const FULL_STATE = {
     { id: 'gemini-4-carbon', ratio: 2, completionRatio: 5 },
   ],
   modelsAt: new Date().toISOString(),
+  // 站点「模型状态」看板的快照（/console/model-status → /api/user/model-status）。
+  modelStatus: {
+    at: new Date().toISOString(),
+    generatedAt: new Date().toISOString(),
+    windowHours: 24,
+    bucketSeconds: 1200,
+    banner: { level: 'warn', text: '部分模型可用率下降' },
+    tiles: { successRate24h: 98.76, modelsUp: 1, modelsTotal: 2 },
+    models: [
+      {
+        name: 'deepseek-v4.1-flash',
+        apis: ['/v1/chat/completions'],
+        status: 'operational',
+        currentTier: 'ok',
+        successRate24h: 99.9,
+        ttftP90Ms24h: 1800,
+        avgLatencyMs: 1200,
+        heartbeat: ['ok', 'ok', 'warn', 'ok'],
+        heartbeatStart: 1700000000,
+      },
+      {
+        name: 'gemini-4-carbon',
+        apis: [],
+        status: 'down',
+        currentTier: 'bad',
+        successRate24h: 0,
+        ttftP90Ms24h: 0,
+        avgLatencyMs: null,
+        heartbeat: ['ok', 'bad', 'none'],
+        heartbeatStart: 1700000000,
+      },
+    ],
+  },
   provider: {
     enabled: true,
     registered: true,
@@ -109,7 +218,10 @@ const FULL_STATE = {
     displayName: 'AgentRouter',
     baseURL: 'http://127.0.0.1:51234/deadbeef/v1',
     apiKeyRef: 'AGENTROUTER_API_KEY',
+    mode: 'proxy',
     userAgent: 'claude-cli/2.0.1 (external, cli)',
+    userAgentPreset: 'claude-code',
+    customUserAgent: '',
     failure: undefined,
     retry: { attempts: 6, retries: 5, baseMs: 800, maxDelayMs: 8000 },
     stats: { requests: 12, retries: 1, exhausted: 0, lastAttempts: 1 },
@@ -127,6 +239,9 @@ const STATES = {
     checkedInToday: false,
     creditedToday: false,
     account: null,
+    accounts: [],
+    activeAccountId: null,
+    accountsTotal: 0,
     apiKey: null,
     lastResult: null,
     lastSuccessDate: '',
@@ -134,6 +249,7 @@ const STATES = {
     history: [],
     models: [],
     modelsAt: null,
+    modelStatus: null,
     provider: { ...FULL_STATE.provider, registered: false, baseURL: null },
   },
   '失败状态（密码错误）': {
@@ -141,6 +257,21 @@ const STATES = {
     checkedInToday: false,
     creditedToday: false,
     lastSuccessDate: '',
+    accounts: FULL_STATE.accounts.map((account, index) => index === 0
+      ? {
+        ...account,
+        checkedInToday: false,
+        creditedToday: false,
+        lastSuccessDate: '',
+        lastResult: {
+          at: new Date().toISOString(),
+          date: '2026-12-14',
+          ok: false,
+          code: 'BAD_CREDENTIALS',
+          message: 'AgentRouter 用户名或密码不正确',
+        },
+      }
+      : account),
     lastResult: {
       at: new Date().toISOString(),
       date: '2026-12-14',
@@ -161,6 +292,20 @@ const STATES = {
       credited: false,
       message: '登录成功，但站点没有返回签到标记，余额也没变化；可能今天已经签过',
     },
+    accounts: [
+      {
+        ...FULL_STATE.accounts[0],
+        creditedToday: false,
+        lastResult: {
+          at: new Date().toISOString(),
+          date: '2026-12-14',
+          ok: true,
+          credited: false,
+          message: '登录成功，但站点没有返回签到标记，余额也没变化；可能今天已经签过',
+        },
+      },
+      FULL_STATE.accounts[1],
+    ],
   },
   '今天已经签过（不该显示成失败）': {
     ...FULL_STATE,
@@ -176,12 +321,31 @@ const STATES = {
       checkedIn: false,
       message: '今天已经签过了，站点不会重复发放额度',
     },
+    accounts: [
+      {
+        ...FULL_STATE.accounts[0],
+        creditedToday: false,
+        lastResult: {
+          at: new Date().toISOString(),
+          date: '2026-12-14',
+          ok: true,
+          credited: false,
+          alreadyCheckedIn: true,
+          checkedIn: false,
+          message: '今天已经签过了，站点不会重复发放额度',
+        },
+      },
+      FULL_STATE.accounts[1],
+    ],
   },
   '无账号 + 站点字段缺失': {
     ...FULL_STATE,
     checkedInToday: false,
     creditedToday: false,
     account: null,
+    accounts: [],
+    activeAccountId: null,
+    accountsTotal: 0,
     apiKey: null,
     lastResult: { at: new Date().toISOString(), date: 'x', ok: false, code: 'NO_ACCOUNT', message: '还没有配置' },
     lastSuccessDate: '',
@@ -189,6 +353,7 @@ const STATES = {
     history: [],
     models: [],
     modelsAt: null,
+    modelStatus: null,
     site: { baseUrl: 'https://agentrouter.org', version: '', quotaPerUnit: 500000 },
     apiKeyAuto: { available: false, reason: '先保存站点账号密码' },
     credentialAvailable: false,
@@ -208,12 +373,28 @@ const STATES = {
       quotaPerUnit: 500000,
       at: new Date().toISOString(),
     },
+    accounts: FULL_STATE.accounts.map((account, index) => index === 0
+      ? {
+        ...account,
+        balance: {
+          quota: null,
+          balance: null,
+          usedQuota: null,
+          unknown: true,
+          group: 'core',
+          username: 'demo',
+          quotaPerUnit: 500000,
+          at: new Date().toISOString(),
+        },
+      }
+      : account),
   },
 }
 
 /** 拦截 fetch：返回指定的 state，其它方法返回错误，验证错误分支。 */
 let stateForFetch = FULL_STATE
 let failMode = null
+let addAccountSeq = 0
 globalThis.fetch = async (url, init) => {
   if (failMode === 'network') throw new Error('boom')
   const body = JSON.parse(init?.body ?? '{}')
@@ -223,6 +404,46 @@ globalThis.fetch = async (url, init) => {
   }
   if (failMode === 'rpc') {
     return { ok: true, status: 200, json: async () => ({ ok: false, error: '模拟失败', code: 'SITE_ERROR' }) }
+  }
+  if (body.method === 'addAccount') {
+    addAccountSeq += 1
+    const id = `acc-new-${addAccountSeq}`
+    const username = String(body.params?.username ?? '').trim()
+    stateForFetch = {
+      ...stateForFetch,
+      accounts: [
+        ...(stateForFetch.accounts ?? []),
+        {
+          ...FULL_STATE.accounts[1],
+          id,
+          username,
+          enabled: true,
+          active: false,
+          addedAt: new Date().toISOString(),
+          checkedInToday: false,
+          creditedToday: false,
+          lastSuccessDate: '',
+          lastResult: null,
+          balance: null,
+          apiKey: null,
+          keySync: null,
+          history: [],
+          historyCount: 0,
+        },
+      ],
+      accountsTotal: (stateForFetch.accounts?.length ?? 0) + 1,
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, result: { added: true, id, username } }) }
+  }
+  if (body.method === 'testApiKey') {
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, result: { ok: true, message: 'API Key 验证通过' } }),
+    }
+  }
+  if (body.method === 'saveApiKey') {
+    return { ok: true, status: 200, json: async () => ({ ok: true, result: { saved: true } }) }
   }
   return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }) }
 }
@@ -312,6 +533,56 @@ async function clickButton(container, label) {
   await settle()
 }
 
+/** 按 label 里的文字找 checkbox（设置页里 checkbox 不少，不能按序号拿）。 */
+function checkboxByLabel(container, text, exact = false) {
+  const label = [...container.querySelectorAll('label')].find((node) => {
+    const t = (node.textContent ?? '').trim()
+    return exact ? t === text : t.includes(text)
+  })
+  const box = label?.querySelector('input[type="checkbox"]')
+  if (box === undefined || box === null) throw new Error(`找不到 checkbox「${text}」`)
+  return box
+}
+
+/** 按精确文字点按钮（「刷新余额」不会被「全部刷新余额」抢走）。 */
+async function clickExact(container, label) {
+  const buttons = [...container.querySelectorAll('button')]
+  const target = buttons.find(b => (b.textContent ?? '').trim() === label)
+  if (target === undefined) {
+    throw new Error(`找不到按钮「${label}」，现有：${buttons.map(b => b.textContent).join(' / ')}`)
+  }
+  target.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+  await settle()
+}
+
+/**
+ * 给受控输入框赋值。jsdom 里 React 18 对合成 input 事件的 onChange 判定不稳定，
+ * 这里用 native setter 写入后再直接调 React 挂在节点上的 onChange。
+ */
+function setInputValue(node, value) {
+  const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set
+  setter.call(node, value)
+  const propsKey = Object.keys(node).find(key => key.startsWith('__reactProps$'))
+  const props = propsKey === undefined ? null : node[propsKey]
+  if (typeof props?.onChange === 'function') {
+    props.onChange({ target: node, currentTarget: node })
+  }
+  node.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+  node.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+}
+
+/** 给受控 select 赋值，并直接触发 React 挂在节点上的 onChange。 */
+function setSelectValue(node, value) {
+  const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+  setter.call(node, value)
+  const propsKey = Object.keys(node).find(key => key.startsWith('__reactProps$'))
+  const props = propsKey === undefined ? null : node[propsKey]
+  if (typeof props?.onChange === 'function') {
+    props.onChange({ target: node, currentTarget: node })
+  }
+  node.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+}
+
 /** 记录所有发出的 RPC。 */
 const rpcCalls = []
 
@@ -330,27 +601,48 @@ await check('导出 apply 是函数', () => {
 
 // ── 注册并取出组件 ─────────────────────────────────────────────
 console.log('\n[2] slot 注册')
+/** 每个 slot 的登记列表，模拟 SlotRegistry.entries（label 委托要读它）。 */
+const slotEntries = new Map()
 let registered
 const fakeCtx = {
   slots: {
+    entries(name) { return [...(slotEntries.get(name) ?? [])] },
     inject(_name, run) { run() },
     register(options, component) {
       registered = { options, component }
+      const entry = { options, component, inject: options.inject }
+      slotEntries.set(options.name, [...(slotEntries.get(options.name) ?? []), entry])
       return () => {}
     },
   },
 }
 await check('apply 不抛错', () => loaded.exports.apply(fakeCtx))
+const configEntry = (slotEntries.get('plugins.bundle.config') ?? [])[0]
+const labelEntry = (slotEntries.get('conversation.input.model.label') ?? [])[0]
+const settingsEntry = (slotEntries.get('settings.section') ?? [])[0]
 await check('注册到 plugins.bundle.config', () => {
-  if (registered?.options?.name !== 'plugins.bundle.config') {
+  if (configEntry === undefined) {
     throw new Error(`注册到 ${registered?.options?.name}`)
   }
 })
 await check('key 是包名', () => {
-  if (registered.options.key !== 'dsh-connect-agentrouter') throw new Error(`key = ${registered.options.key}`)
+  if (configEntry.options.key !== 'dsh-connect-agentrouter') throw new Error(`key = ${configEntry.options.key}`)
+})
+await check('注册模型切换菜单的 label 槽位（priority 要能盖过已有的 -105/-102）', () => {
+  if (labelEntry === undefined) throw new Error('没有注册 conversation.input.model.label')
+  if (labelEntry.options.priority !== -110) throw new Error(`priority = ${labelEntry.options.priority}`)
+  if (typeof labelEntry.inject !== 'function') throw new Error('label 没有 inject 面')
+})
+await check('注册到设置页 settings.section', () => {
+  if (settingsEntry === undefined) throw new Error('没有注册 settings.section')
+  if (settingsEntry.options.id !== 'agentrouter') throw new Error(`id = ${settingsEntry.options.id}`)
+  if (typeof settingsEntry.options.label !== 'function' || settingsEntry.options.label() !== 'AgentRouter') {
+    throw new Error('设置页导航标签不对')
+  }
 })
 
-const View = registered.component
+const View = configEntry.component
+const SettingsView = settingsEntry.component
 
 // ── 各状态都能渲染 ─────────────────────────────────────────────
 console.log('\n[3] 各状态渲染')
@@ -368,7 +660,7 @@ for (const [label, state] of Object.entries(STATES)) {
     const text = view.text()
     view.unmount()
     if (text.includes('正在读取状态')) throw new Error('page 停在加载态')
-    if (!text.includes('站点账号')) throw new Error('page 缺少账号区')
+    if (!text.includes('账号池')) throw new Error('page 缺少账号区')
   })
 }
 
@@ -388,53 +680,217 @@ await check('显示余额 $1.2345', () => {
 await check('显示供应商 id', () => {
   if (!pageText.includes('agentrouter')) throw new Error('缺少 provider id')
 })
-await check('显示转发 baseURL', () => {
-  if (!pageText.includes('127.0.0.1')) throw new Error('缺少 baseURL')
-})
-await check('显示 UA 门禁说明', () => {
-  if (!pageText.includes('unauthorized client detected')) throw new Error('缺少 UA 门禁说明')
-})
-await check('显示「GitHub 注册需先设密码」提示', () => {
-  if (!pageText.includes('修改密码')) throw new Error('缺少设密码提示')
-})
-await check('显示模型列表入口', () => {
-  if (!pageText.includes('查看模型列表')) throw new Error('缺少模型列表入口')
-})
 await check('显示签到历史入口', () => {
   if (!pageText.includes('签到历史')) throw new Error('缺少历史区')
+})
+await check('显示模型状态区块', () => {
+  if (!pageText.includes('模型状态')) throw new Error('缺少模型状态区')
+  if (!pageText.includes('98.76%') || !pageText.includes('1 / 2')) throw new Error('缺少可用率 / 可用模型汇总')
+  if (!pageText.includes('数据更新于')) throw new Error('缺少数据更新时间')
+})
+await check('模型状态显示每个模型的等级与延迟', () => {
+  if (!pageText.includes('99.90%') || !pageText.includes('1800 ms')) throw new Error('缺少可用率或首字延迟')
+  if (!pageText.includes('不可用')) throw new Error('缺少 down 模型的「不可用」徽标')
+  if (!pageText.includes('最近有效心跳：完全不可用')) throw new Error('最后一格为灰时没有回退到前一个非灰心跳')
+  if (!pageText.includes('最近有效心跳：可用')) throw new Error('缺少正常模型的有效心跳提示')
+  if (!pageText.includes('每 5 分钟自动刷新')) throw new Error('缺少模型状态自动刷新间隔')
+  if (!pageText.includes('1200 ms')) throw new Error('缺少平均延迟')
+})
+await check('心跳格子带时间与等级提示', () => {
+  const cells = [...page.container.querySelectorAll('span[title]')].map(node => node.getAttribute('title'))
+  if (!cells.some(title => title.includes('可用'))) throw new Error('心跳格子没有等级提示')
+  if (!cells.some(title => title.includes('06:13:20'))) throw new Error(`心跳时间不对：${cells.slice(0, 3).join(' | ')}`)
+  const bars = page.container.querySelectorAll('span[title]')
+  if (bars.length < 5) throw new Error('心跳格子数量不足')
 })
 await check('页面不含 undefined / [object Object]', () => {
   if (pageText.includes('undefined') || pageText.includes('[object Object]')) {
     throw new Error('渲染结果里有 undefined 或 [object Object]')
   }
 })
-await check('密码框不回显已存密码', () => {
-  const inputs = [...page.container.querySelectorAll('input[type="password"]')]
-  if (inputs.length === 0) throw new Error('没有密码输入框')
-  for (const input of inputs) {
-    if (input.value !== '') throw new Error(`密码框预填了值：${input.value}`)
-  }
+
+await check('插件页不再放配置表单，指向设置页', () => {
+  const labels = [...page.container.querySelectorAll('button')].map(b => (b.textContent ?? '').trim())
+  const forbidden = ['添加账号', '保存设置', '同步模型列表', '查看模型列表', '高级信息', '设为当前', '编辑', '删除', '验证连通性', '重新自动获取']
+  const hit = forbidden.find(label => labels.some(text => text.includes(label)))
+  if (hit !== undefined) throw new Error(`插件页里还有配置入口：${hit}`)
+  if (!pageText.includes('设置 → AgentRouter')) throw new Error('插件页没有指向设置页')
 })
 
 // ── 模型 Key 区（自动获取这条链路） ─────────────────────────────
-await check('显示「站点账号」与「模型 Key」两个分区', () => {
-  if (!pageText.includes('站点账号') || !pageText.includes('模型 Key')) {
+await check('显示「账号池」与「模型 Key」两个分区', () => {
+  if (!pageText.includes('账号池') || !pageText.includes('模型 Key')) {
     throw new Error('缺少账号区或 Key 区标题')
   }
-})
-await check('说明 Key 不用手贴', () => {
-  if (!pageText.includes('自动获取模型 Key') || !pageText.includes('不用手贴')) {
-    throw new Error('缺少自动获取的说明文案')
-  }
-})
-await check('显示令牌名', () => {
-  if (!pageText.includes('dsh-connect-agentrouter')) throw new Error('缺少令牌名提示')
 })
 await check('Key 区标注来源为自动获取', () => {
   if (!pageText.includes('自动获取 sk-abcd…mnop')) {
     throw new Error('Key 来源或掩码没显示')
   }
 })
+
+// ── 设置页（settings.section） ─────────────────────────────────
+console.log('\n[4c] 设置页')
+stateForFetch = FULL_STATE
+const settings = await mount(React.createElement(SettingsView))
+const settingsText = settings.text()
+await check('设置页承载账号池、模型供应商与全部配置区', () => {
+  for (const label of ['① 账号池', '模型供应商', '模型请求与刷新', '开关', '当前配置']) {
+    if (!settingsText.includes(label)) throw new Error(`缺少「${label}」`)
+  }
+  if (settingsText.includes('② 模型 Key')) throw new Error('设置页还残留旧的全局 Key 分区')
+})
+await check('账号卡片不再放模型 Key 的输入和操作', () => {
+  const labels = [...settings.container.querySelectorAll('button')].map(b => (b.textContent ?? '').trim())
+  const forbidden = ['自动获取模型 Key', '重新自动获取模型 Key', '验证连通性', '验证并保存', '保存这个 Key', '删除 Key']
+  const hit = forbidden.find(label => labels.some(text => text.includes(label)))
+  if (hit !== undefined) throw new Error(`账号卡片里还有 Key 操作：${hit}`)
+  if (settings.container.querySelectorAll('input[type="password"]').length > 0) {
+    throw new Error('账号卡片里还有 Key 输入框')
+  }
+})
+await check('设置页显示 UA 门禁说明', () => {
+  if (!settingsText.includes('unauthorized client detected')) throw new Error('缺少 UA 门禁说明')
+})
+await check('设置页显示「GitHub 注册需先设密码」提示', () => {
+  if (!settingsText.includes('修改密码')) throw new Error('缺少设密码提示')
+})
+await check('设置页显示模型列表入口', () => {
+  if (!settingsText.includes('查看模型列表')) throw new Error('缺少模型列表入口')
+})
+await check('Key 的配置与获取入口都在账号编辑弹窗里', async () => {
+  await clickExact(settings.container, '编辑')
+  const dialog = settings.container.querySelector('[role="dialog"]')
+  if (dialog === null) throw new Error('点编辑没有打开账号弹窗')
+  if (dialog.getAttribute('aria-label') !== '编辑账号') throw new Error('弹窗不是编辑账号')
+  const text = dialog.textContent ?? ''
+  for (const label of ['模型 Key', '每个账号各自保存一个 Key', '自动获取 sk-abcd…mnop']) {
+    if (!text.includes(label)) throw new Error(`编辑弹窗缺少「${label}」`)
+  }
+  if (!text.includes('自动获取模型 Key')) throw new Error('编辑弹窗缺少获取 Key 的入口')
+  const inputs = [...dialog.querySelectorAll('input[type="password"]')]
+  if (inputs.length === 0) throw new Error('编辑弹窗没有密码或 Key 输入框')
+  for (const input of inputs) {
+    if (input.value !== '') throw new Error(`密码或 Key 输入框预填了值：${input.value}`)
+  }
+  if (dialog.querySelector('input[placeholder="sk-abcd…mnop"]') === null) throw new Error('缺少 Key 输入框')
+  const close = dialog.querySelector('[aria-label="关闭"]')
+  if (close === null) throw new Error('编辑弹窗没有关闭按钮')
+  close.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+  await settle()
+  if (settings.container.querySelector('[role="dialog"]') !== null) throw new Error('关闭按钮没有关闭弹窗')
+})
+await check('设置页显示令牌名', () => {
+  if (!settingsText.includes('dsh-connect-agentrouter')) throw new Error('缺少令牌名提示')
+})
+await check('设置页显示刷新节奏与开关', () => {
+  const text = settings.text()
+  for (const label of ['AgentRouter 设置', '模型请求与刷新', '余额刷新间隔', '模型目录刷新间隔', '每天自动签到', '启用模型供应商']) {
+    if (!text.includes(label)) throw new Error(`缺少「${label}」`)
+  }
+})
+await check('设置页默认值来自 state.settings', () => {
+  const numbers = [...settings.container.querySelectorAll('input[type="number"]')]
+  if (numbers.length !== 2) throw new Error(`number 输入框 ${numbers.length} 个`)
+  if (numbers[0].value !== '3' || numbers[1].value !== '5') {
+    throw new Error(`默认为 ${numbers.map(node => node.value).join(' / ')}`)
+  }
+  const selects = [...settings.container.querySelectorAll('select')]
+  const ua = selects.find(node => [...node.options].some(option => option.value === 'custom'))
+  const effort = selects.find(node => [...node.options].some(option => option.value === 'xhigh'))
+  if (ua === undefined) throw new Error('没有模型请求 UA 选择器')
+  if (effort === undefined) throw new Error('没有默认思考等级选择器')
+  if (ua.value !== 'claude-code') throw new Error(`UA 默认值 ${ua.value}`)
+  if (ua.options.length !== USER_AGENT_PRESETS.length + 1) {
+    throw new Error(`UA 选项 ${ua.options.length} 个，预期 ${USER_AGENT_PRESETS.length + 1} 个`)
+  }
+  if (effort.value !== '') throw new Error(`思考等级默认值 ${effort.value}`)
+  if (effort.options.length !== REASONING_EFFORT_LEVELS.length) {
+    throw new Error(`思考等级选项 ${effort.options.length} 个`)
+  }
+  if (![...effort.options].some(option => option.textContent.includes('不设置默认'))) {
+    throw new Error('思考等级缺少「不设置默认」选项')
+  }
+})
+await check('未修改时保存按钮禁用', () => {
+  const save = [...settings.container.querySelectorAll('button')]
+    .find(button => (button.textContent ?? '').includes('保存设置'))
+  if (save === undefined) throw new Error('没有保存按钮')
+  if (save.disabled !== true) throw new Error('保存按钮没禁用')
+})
+await check('改间隔后保存发出 saveSettings', async () => {
+  const numbers = [...settings.container.querySelectorAll('input[type="number"]')]
+  setInputValue(numbers[0], '5')
+  setInputValue(numbers[1], '12')
+  await settle()
+  rpcCalls.length = 0
+  await clickButton(settings.container, '保存设置')
+  const call = rpcCalls.find(entry => entry.method === 'saveSettings')
+  if (call === undefined) throw new Error(`没有发出 saveSettings：${rpcCalls.map(c => c.method).join(',')}`)
+  if (call.params?.balanceRefreshMinutes !== 5 || call.params?.modelRefreshHours !== 12) {
+    throw new Error(`参数为 ${JSON.stringify(call.params)}`)
+  }
+  if (call.params?.userAgent !== 'claude-code' || call.params?.customUserAgent !== '' || call.params?.reasoningEffort !== '') {
+    throw new Error(`请求 UA / 思考等级没有随设置一起保存：${JSON.stringify(call.params)}`)
+  }
+})
+await check('可保存自定义 UA 与默认思考等级', async () => {
+  const uaSelect = [...settings.container.querySelectorAll('select')]
+    .find(node => [...node.options].some(option => option.value === 'custom'))
+  if (uaSelect === undefined) throw new Error('没有 UA 选择器')
+  setSelectValue(uaSelect, 'custom')
+  await settle()
+  const customInput = settings.container.querySelector('input[placeholder="填写站点允许的客户端标识"]')
+  if (customInput === null) throw new Error('选自定义 UA 后没有出现输入框')
+  setInputValue(customInput, '  VendorTest/1.0 (+https://example.com)  ')
+  await settle()
+  const effortSelect = [...settings.container.querySelectorAll('select')]
+    .find(node => [...node.options].some(option => option.value === 'xhigh'))
+  setSelectValue(effortSelect, 'xhigh')
+  await settle()
+  rpcCalls.length = 0
+  await clickButton(settings.container, '保存设置')
+  const call = rpcCalls.find(entry => entry.method === 'saveSettings')
+  if (call === undefined) throw new Error(`没有发出 saveSettings：${rpcCalls.map(c => c.method).join(',')}`)
+  if (call.params?.userAgent !== 'custom' || call.params?.customUserAgent !== 'VendorTest/1.0 (+https://example.com)' || call.params?.reasoningEffort !== 'xhigh') {
+    throw new Error(`参数为 ${JSON.stringify(call.params)}`)
+  }
+})
+await check('选 DeepSeek Harness 直连时提示必须实测 UA', async () => {
+  const uaSelect = [...settings.container.querySelectorAll('select')]
+    .find(node => [...node.options].some(option => option.value === 'deepseek-harness'))
+  if (uaSelect === undefined) throw new Error('UA 预设里没有 DeepSeek Harness')
+  setSelectValue(uaSelect, 'deepseek-harness')
+  await settle()
+  const text = settings.text()
+  if (!text.includes('直连需实测')) throw new Error('没有直连 UA 风险提示')
+  if (!text.includes('unauthorized client detected')) throw new Error('没有说明被拒时怎么办')
+})
+await check('设置页开关直接调用 RPC', async () => {
+  rpcCalls.length = 0
+  const first = checkboxByLabel(settings.container, '每天自动签到')
+  first.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
+  await settle()
+  if (!rpcCalls.some(entry => entry.method === 'setCheckInEnabled')) {
+    throw new Error(`签到开关没发出 RPC：${rpcCalls.map(c => c.method).join(',')}`)
+  }
+  rpcCalls.length = 0
+  const second = checkboxByLabel(settings.container, '启用模型供应商')
+  second.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
+  await settle()
+  if (!rpcCalls.some(entry => entry.method === 'setEnabled')) {
+    throw new Error(`供应商开关没发出 RPC：${rpcCalls.map(c => c.method).join(',')}`)
+  }
+})
+await check('设置页读取失败时给出可重试提示', async () => {
+  failMode = 'network'
+  const view = await mount(React.createElement(SettingsView))
+  const text = view.text()
+  view.unmount()
+  failMode = null
+  if (!text.includes('读取插件状态失败')) throw new Error(`失败态文案：${text.slice(0, 120)}`)
+})
+settings.unmount()
 
 
 // ── 关键分支：成功/失败语义不能混 ───────────────────────────────
@@ -485,10 +941,17 @@ await check('未确认到账时不报红色失败', () => {
   stateForFetch = {
     ...FULL_STATE,
     apiKey: null,
-    keySync: { ok: false, code: 'ACCESS_TOKEN_INVALID', message: '站点拒绝了登录凭据（access token 无效或已过期）' },
+    accounts: FULL_STATE.accounts.map((account, index) => index === 0
+      ? {
+        ...account,
+        apiKey: null,
+        keySync: { ok: false, code: 'ACCESS_TOKEN_INVALID', message: '站点拒绝了登录凭据（access token 无效或已过期）' },
+      }
+      : account),
     lastResult: { ...FULL_STATE.lastResult, ok: true, apiKey: { ok: false, code: 'ACCESS_TOKEN_INVALID', message: 'access token 无效' } },
   }
-  const v = await mount(React.createElement(View, { view: 'page' }))
+  const v = await mount(React.createElement(SettingsView))
+  await clickExact(v.container, '编辑')
   const text = v.text()
   v.unmount()
   await check('自动取 Key 失败时给出说明', () => {
@@ -506,9 +969,16 @@ await check('未确认到账时不报红色失败', () => {
   stateForFetch = {
     ...FULL_STATE,
     apiKey: { preview: 'sk-manu…9999', source: 'manual' },
-    keySync: { ok: true, skipped: true, source: 'manual', message: '模型 Key 是手动配置的，自动同步不会覆盖它' },
+    accounts: FULL_STATE.accounts.map((account, index) => index === 0
+      ? {
+        ...account,
+        apiKey: { preview: 'sk-manu…9999', source: 'manual', at: new Date().toISOString() },
+        keySync: { ok: true, skipped: true, source: 'manual', message: '模型 Key 是手动配置的，自动同步不会覆盖它' },
+      }
+      : account),
   }
-  const v = await mount(React.createElement(View, { view: 'page' }))
+  const v = await mount(React.createElement(SettingsView))
+  await clickExact(v.container, '编辑')
   const text = v.text()
   v.unmount()
   await check('手动 Key 标注为手动填写', () => {
@@ -521,6 +991,8 @@ console.log('\n[5] 交互接线')
 // 前面的分支把 stateForFetch 换成了别的状态；面板每次动作后会重新拉 state，
 // 不重置的话这里的按钮文字会跟着上一个分支跑。
 stateForFetch = FULL_STATE
+
+// 插件页只留状态与日常动作：签到 / 刷新余额 / 模型状态 / 签到历史。
 await check('点「立即签到」发出 checkInNow', async () => {
   rpcCalls.length = 0
   await clickButton(page.container, '立即签到')
@@ -528,50 +1000,305 @@ await check('点「立即签到」发出 checkInNow', async () => {
     throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
   }
 })
-await check('点「重新自动获取」发出 acquireApiKey', async () => {
+await check('点「刷新状态」发出 refreshModelStatus', async () => {
   rpcCalls.length = 0
-  await clickButton(page.container, '重新自动获取')
-  if (!rpcCalls.some(c => c.method === 'acquireApiKey')) {
+  await clickButton(page.container, '刷新状态')
+  if (!rpcCalls.some(c => c.method === 'refreshModelStatus')) {
     throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
   }
-})
-await check('点「验证连通性」发出 testApiKey', async () => {
-  rpcCalls.length = 0
-  await clickButton(page.container, '验证连通性')
-  if (!rpcCalls.some(c => c.method === 'testApiKey')) {
-    throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
-  }
-})
-await check('点「同步模型列表」发出 refreshModels', async () => {
-  rpcCalls.length = 0
-  await clickButton(page.container, '同步模型列表')
-  if (!rpcCalls.some(c => c.method === 'refreshModels')) {
-    throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
-  }
-})
-await check('点「查看模型列表」展开表格', async () => {
-  await clickButton(page.container, '查看模型列表')
-  if (!page.text().includes('deepseek-v4.1-flash')) throw new Error('模型表格没展开')
 })
 await check('点「签到历史」展开历史', async () => {
   await clickButton(page.container, '展开')
   if (!page.text().includes('签到成功，额度已到账')) throw new Error('历史没展开')
 })
+await check('点「全部签到」发出 checkInAll', async () => {
+  rpcCalls.length = 0
+  await clickButton(page.container, '全部签到')
+  if (!rpcCalls.some(c => c.method === 'checkInAll')) {
+    throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  }
+})
+await check('点「全部刷新余额」发出 refreshBalance({ all: true })', async () => {
+  rpcCalls.length = 0
+  await clickButton(page.container, '全部刷新余额')
+  const call = rpcCalls.find(c => c.method === 'refreshBalance')
+  if (call === undefined) throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  if (call.params?.all !== true) throw new Error(`params = ${JSON.stringify(call.params)}`)
+})
+await check('点「立即签到」带上账号 id', async () => {
+  rpcCalls.length = 0
+  await clickButton(page.container, '立即签到')
+  const call = rpcCalls.find(c => c.method === 'checkInNow')
+  if (call === undefined) throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  if (call.params?.accountId !== 'acc-1') throw new Error(`params = ${JSON.stringify(call.params)}`)
+})
+await check('单账号「刷新余额」发出 refreshBalance({ accountId })', async () => {
+  rpcCalls.length = 0
+  await clickExact(page.container, '刷新余额')
+  const call = rpcCalls.find(c => c.method === 'refreshBalance')
+  if (call === undefined) throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  if (call.params?.accountId !== 'acc-1') throw new Error(`params = ${JSON.stringify(call.params)}`)
+})
+
+// 设置页：账号池、模型 Key 与模型供应商的配置动作。
+const settings2 = await mount(React.createElement(SettingsView))
+await check('点「编辑」后才出现该账号的模型 Key 操作', async () => {
+  if (settings2.container.querySelector('[role="dialog"]') !== null) throw new Error('不应该一开始就有账号弹窗')
+  await clickExact(settings2.container, '编辑')
+  const dialog = settings2.container.querySelector('[role="dialog"]')
+  if (dialog === null) throw new Error('点编辑没有打开账号弹窗')
+  if (dialog.querySelector('input[placeholder="sk-abcd…mnop"]') === null) throw new Error('编辑弹窗里没有该账号的 Key 输入框')
+  if (!dialog.textContent.includes('重新自动获取模型 Key')) throw new Error('编辑弹窗里没有重新获取入口')
+})
+await check('点「重新自动获取模型 Key」发出 acquireApiKey({ accountId })', async () => {
+  rpcCalls.length = 0
+  await clickButton(settings2.container, '重新自动获取模型 Key')
+  const call = rpcCalls.find(c => c.method === 'acquireApiKey')
+  if (call === undefined) {
+    throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  }
+  if (call.params?.accountId !== 'acc-1') throw new Error(`params = ${JSON.stringify(call.params)}`)
+})
+await check('点「验证连通性」发出 testApiKey({ accountId })', async () => {
+  rpcCalls.length = 0
+  await clickButton(settings2.container, '验证连通性')
+  const call = rpcCalls.find(c => c.method === 'testApiKey')
+  if (call === undefined) {
+    throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  }
+  if (call.params?.accountId !== 'acc-1') throw new Error(`params = ${JSON.stringify(call.params)}`)
+})
+await check('在编辑弹窗里保存手动 Key 发出 saveApiKey({ accountId, apiKey })', async () => {
+  const input = settings2.container.querySelector('[role="dialog"] input[placeholder="sk-abcd…mnop"]')
+  if (input === null) throw new Error('找不到编辑弹窗里的 Key 输入框')
+  setInputValue(input, 'sk-manual-5678')
+  await settle()
+  rpcCalls.length = 0
+  await clickExact(settings2.container, '保存这个 Key')
+  const call = rpcCalls.find(c => c.method === 'saveApiKey')
+  if (call === undefined) throw new Error(`没有发出 saveApiKey：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  if (call.params?.accountId !== 'acc-1' || call.params?.apiKey !== 'sk-manual-5678') {
+    throw new Error(`params = ${JSON.stringify(call.params)}`)
+  }
+  const cleared = settings2.container.querySelector('[role="dialog"] input[placeholder="sk-abcd…mnop"]')
+  if (cleared === null || cleared.value !== '') throw new Error('保存后 Key 输入框没有清空')
+})
+await check('删除 Key 要二次确认，确认后发出 clearApiKey({ accountId })', async () => {
+  await clickExact(settings2.container, '删除 Key')
+  if (!settings2.text().includes('确认删除（这个账号的模型将不可用）')) throw new Error('没有出现删除 Key 的二次确认')
+  rpcCalls.length = 0
+  await clickExact(settings2.container, '确认删除（这个账号的模型将不可用）')
+  const call = rpcCalls.find(c => c.method === 'clearApiKey')
+  if (call === undefined) throw new Error(`没有发出 clearApiKey：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  if (call.params?.accountId !== 'acc-1') throw new Error(`params = ${JSON.stringify(call.params)}`)
+})
+await check('点弹窗关闭按钮可回到账号池', async () => {
+  await clickExact(settings2.container, '×')
+  if (settings2.container.querySelector('[role="dialog"]') !== null) throw new Error('点击关闭后弹窗还在')
+})
+await check('点「同步模型列表」发出 refreshModels', async () => {
+  rpcCalls.length = 0
+  await clickButton(settings2.container, '同步模型列表')
+  if (!rpcCalls.some(c => c.method === 'refreshModels')) {
+    throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  }
+})
+await check('点「查看模型列表」展开表格', async () => {
+  await clickButton(settings2.container, '查看模型列表')
+  if (!settings2.text().includes('deepseek-v4.1-flash')) throw new Error('模型表格没展开')
+})
 await check('点「高级信息」展开重试与转发统计', async () => {
-  await clickButton(page.container, '高级信息')
-  const text = page.text()
+  await clickButton(settings2.container, '高级信息')
+  const text = settings2.text()
   if (!text.includes('失败自动重试') || !text.includes('转发统计')) {
     throw new Error('高级信息里缺少重试/统计行')
   }
   if (!text.includes('最多 5 次（共 6 次尝试）')) throw new Error('重试次数没渲染')
   if (!text.includes('请求 12 次')) throw new Error('转发统计没渲染')
+  if (!text.includes('127.0.0.1')) throw new Error('高级信息里没有转发 baseURL')
+  if (!text.includes('unauthorized client detected')) throw new Error('缺少 UA 门禁说明')
 })
-await check('删除账号需要二次确认', async () => {
-  await clickButton(page.container, '删除账号')
-  const text = page.text()
-  if (!text.includes('确认删除')) throw new Error('没有出现二次确认')
+await check('点「设为当前」发出 setActiveAccount', async () => {
+  rpcCalls.length = 0
+  await clickButton(settings2.container, '设为当前')
+  const call = rpcCalls.find(c => c.method === 'setActiveAccount')
+  if (call === undefined) throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  if (call.params?.id !== 'acc-2') throw new Error(`params = ${JSON.stringify(call.params)}`)
 })
+await check('取消「自动签到（仅此账号）」发出 setAccountEnabled', async () => {
+  rpcCalls.length = 0
+  const box = checkboxByLabel(settings2.container, '自动签到（仅此账号）', true)
+  box.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
+  await settle()
+  const call = rpcCalls.find(c => c.method === 'setAccountEnabled')
+  if (call === undefined) throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  if (call.params?.id !== 'acc-1' || call.params?.enabled !== false) {
+    throw new Error(`params = ${JSON.stringify(call.params)}`)
+  }
+})
+await check('点「编辑」改用户名后保存发出 saveAccount', async () => {
+  await clickExact(settings2.container, '编辑')
+  const dialog = settings2.container.querySelector('[role="dialog"]')
+  if (dialog === null) throw new Error('编辑账号没有打开弹窗')
+  if (dialog.getAttribute('aria-modal') !== 'true') throw new Error('弹窗缺少 aria-modal')
+  if (dialog.getAttribute('aria-label') !== '编辑账号') throw new Error('弹窗缺少可访问名称')
+  if (dialog.querySelector('[aria-label="关闭"]') === null) throw new Error('弹窗没有关闭按钮')
+  const usernameInput = settings2.container.querySelector('input[autocomplete="username"]')
+  const passwordInput = settings2.container.querySelector('input[placeholder="留空则保留原密码"]')
+  if (usernameInput === null || passwordInput === null) throw new Error('没有出现编辑输入框')
+  if (usernameInput.value !== 'demo@example.com' || passwordInput.value !== '') {
+    throw new Error('编辑弹窗应回填用户名、但不回显密码')
+  }
+  setInputValue(usernameInput, 'demo-renamed@example.com')
+  await settle()
+  rpcCalls.length = 0
+  await clickExact(settings2.container, '保存修改')
+  const call = rpcCalls.find(c => c.method === 'saveAccount')
+  if (call === undefined) throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  if (call.params?.id !== 'acc-1' || call.params?.username !== 'demo-renamed@example.com') {
+    throw new Error(`params = ${JSON.stringify(call.params)}`)
+  }
+  if (settings2.container.querySelector('[role="dialog"]') !== null) throw new Error('保存成功后弹窗没有关闭')
+})
+await check('添加账号在弹窗中进行：取消或 Esc 可关闭', async () => {
+  await clickExact(settings2.container, '添加账号')
+  let dialog = settings2.container.querySelector('[role="dialog"]')
+  if (dialog === null || !dialog.textContent.includes('添加账号')) throw new Error('没有打开添加账号弹窗')
+  const cancel = [...dialog.querySelectorAll('button')].find(button => (button.textContent ?? '').trim() === '取消')
+  if (cancel === undefined) throw new Error('弹窗里没有取消按钮')
+  cancel.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+  await settle()
+  if (settings2.container.querySelector('[role="dialog"]') !== null) throw new Error('取消没有关闭弹窗')
+  await clickExact(settings2.container, '添加账号')
+  if (settings2.container.querySelector('[role="dialog"]') === null) throw new Error('重新打开失败')
+  document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+  await settle()
+  if (settings2.container.querySelector('[role="dialog"]') !== null) throw new Error('Esc 没有关闭弹窗')
+})
+await check('添加账号：填用户名密码后发出 addAccount', async () => {
+  await clickExact(settings2.container, '添加账号')
+  const dialog = settings2.container.querySelector('[role="dialog"]')
+  if (dialog === null) throw new Error('没有打开添加账号弹窗')
+  const usernameInput = dialog.querySelector('input[placeholder="AgentRouter 用户名或邮箱"]')
+  const passwordInput = dialog.querySelector('input[placeholder="站点登录密码"]')
+  if (usernameInput === null || passwordInput === null) throw new Error('弹窗里没有用户名密码输入框')
+  const confirmButton = () => [...dialog.querySelectorAll('button')].find(button => (button.textContent ?? '').trim() === '确认添加')
+  if (confirmButton()?.disabled !== true) throw new Error('空表单时「确认添加」没有禁用')
+  setInputValue(usernameInput, 'third@example.com')
+  await settle()
+  if (confirmButton()?.disabled !== true) throw new Error('只填用户名时「确认添加」没有禁用')
+  setInputValue(passwordInput, 'hunter2')
+  await settle()
+  if (confirmButton()?.disabled === true) throw new Error('填完用户名密码后「确认添加」仍禁用')
+  rpcCalls.length = 0
+  await clickExact(settings2.container, '确认添加')
+  const call = rpcCalls.find(c => c.method === 'addAccount')
+  if (call === undefined) throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  if (call.params?.username !== 'third@example.com' || call.params?.password !== 'hunter2') {
+    throw new Error(`params = ${JSON.stringify(call.params)}`)
+  }
+  const kept = settings2.container.querySelector('[role="dialog"]')
+  if (kept === null) throw new Error('添加成功后弹窗被关闭，没法继续配置 Key')
+  if (kept.getAttribute('aria-label') !== '编辑账号') throw new Error('添加成功后弹窗没有切到编辑态')
+  if (!kept.textContent.includes('账号已保存到账号池')) throw new Error('添加成功后没有提示账号已保存')
+  if (!kept.textContent.includes('可以继续获取、填写或验证模型 Key')) throw new Error('添加成功后没有引导继续配置 Key')
+})
+await check('刚添加的账号可直接自动获取 Key，不重复 addAccount', async () => {
+  rpcCalls.length = 0
+  await clickButton(settings2.container, '自动获取模型 Key')
+  if (rpcCalls.some(entry => entry.method === 'addAccount')) throw new Error('获取 Key 时重复保存了账号')
+  const call = rpcCalls.find(entry => entry.method === 'acquireApiKey')
+  if (call === undefined) throw new Error(`没有发出 acquireApiKey：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  if (call.params?.accountId !== 'acc-new-1') throw new Error(`params = ${JSON.stringify(call.params)}`)
+  if (settings2.container.querySelector('[role="dialog"]') === null) throw new Error('获取 Key 后弹窗不见了')
+  await clickExact(settings2.container, '×')
+  if (settings2.container.querySelector('[role="dialog"]') !== null) throw new Error('关闭弹窗失败')
+})
+await check('新建账号时可直接验证并自动保存 Key', async () => {
+  await clickExact(settings2.container, '添加账号')
+  let dialog = settings2.container.querySelector('[role="dialog"]')
+  if (dialog === null) throw new Error('没有打开添加账号弹窗')
+  const usernameInput = dialog.querySelector('input[placeholder="AgentRouter 用户名或邮箱"]')
+  const passwordInput = dialog.querySelector('input[placeholder="站点登录密码"]')
+  const keyInput = dialog.querySelector('input[placeholder="sk-..."]')
+  if (usernameInput === null || passwordInput === null || keyInput === null) {
+    throw new Error('新建弹窗缺少用户名、密码或 Key 输入框')
+  }
+  setInputValue(usernameInput, 'add-key@example.com')
+  setInputValue(passwordInput, 'hunter3')
+  setInputValue(keyInput, 'sk-direct-add-0000')
+  await settle()
+  rpcCalls.length = 0
+  await clickExact(settings2.container, '验证并保存')
+  const addCall = rpcCalls.find(entry => entry.method === 'addAccount')
+  if (addCall === undefined) throw new Error('验证新账号的 Key 前没有保存账号')
+  if (addCall.params?.username !== 'add-key@example.com' || addCall.params?.password !== 'hunter3') {
+    throw new Error(`addAccount params = ${JSON.stringify(addCall.params)}`)
+  }
+  const testCall = rpcCalls.find(entry => entry.method === 'testApiKey')
+  if (testCall === undefined) throw new Error('没有发出 testApiKey')
+  if (testCall.params?.accountId !== 'acc-new-2' || testCall.params?.apiKey !== 'sk-direct-add-0000') {
+    throw new Error(`testApiKey params = ${JSON.stringify(testCall.params)}`)
+  }
+  const saveCall = rpcCalls.find(entry => entry.method === 'saveApiKey')
+  if (saveCall === undefined) throw new Error('验证通过后没有自动 saveApiKey')
+  if (saveCall.params?.accountId !== 'acc-new-2' || saveCall.params?.apiKey !== 'sk-direct-add-0000') {
+    throw new Error(`saveApiKey params = ${JSON.stringify(saveCall.params)}`)
+  }
+  dialog = settings2.container.querySelector('[role="dialog"]')
+  if (dialog === null) throw new Error('保存账号后没有留在弹窗里')
+  if (dialog.getAttribute('aria-label') !== '编辑账号') throw new Error('新建弹窗没有切换为编辑态')
+  if (!settings2.text().includes('已自动保存')) throw new Error('没有提示验证通过已自动保存')
+  await clickExact(settings2.container, '×')
+  if (settings2.container.querySelector('[role="dialog"]') !== null) throw new Error('关闭弹窗失败')
+})
+await check('删除账号需要二次确认，确认后发出 clearAccount', async () => {
+  await clickExact(settings2.container, '删除')
+  if (!settings2.text().includes('确认删除')) throw new Error('没有出现二次确认')
+  rpcCalls.length = 0
+  await clickExact(settings2.container, '确认删除')
+  const call = rpcCalls.find(c => c.method === 'clearAccount')
+  if (call === undefined) throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+  if (call.params?.id !== 'acc-1') throw new Error(`params = ${JSON.stringify(call.params)}`)
+})
+settings2.unmount()
 page.unmount()
+
+// 余额自动刷新：进入面板刷一次，之后按设置里的间隔重复；离开面板就停。
+await check('面板打开时立刻刷新一次余额，并按设置的间隔开定时器', async () => {
+  const realSetInterval = globalThis.setInterval
+  const realClearInterval = globalThis.clearInterval
+  const intervals = new Map()
+  let sequence = 0
+  globalThis.setInterval = (fn, ms) => {
+    // jsdom 的 requestAnimationFrame 也走全局 setInterval，所以这里要真的创建，
+    // 只额外记下插件自己开的 3 分钟定时器。
+    sequence += 1
+    const id = realSetInterval(fn, ms)
+    if (ms === 180000 || ms === 30000) intervals.set(id, { ms, fn })
+    return id
+  }
+  globalThis.clearInterval = (id) => { intervals.delete(id); realClearInterval(id) }
+  try {
+    stateForFetch = FULL_STATE
+    rpcCalls.length = 0
+    const view = await mount(React.createElement(View, { view: 'page' }))
+    const call = rpcCalls.find(entry => entry.method === 'refreshBalance')
+    if (call === undefined || call.params?.all !== true) {
+      throw new Error(`进入面板没有立即刷新余额：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+    }
+    const timers = [...intervals.values()].filter(timer => timer.ms === 180000)
+    if (timers.length !== 1) throw new Error(`180000ms 的定时器有 ${timers.length} 个`)
+    const statusTimers = [...intervals.values()].filter(timer => timer.ms === 30000)
+    if (statusTimers.length !== 1) throw new Error(`模型状态 30 秒轮询定时器有 ${statusTimers.length} 个`)
+    view.unmount()
+    await settle()
+    if (intervals.size !== 0) throw new Error(`卸载后还剩 ${intervals.size} 个定时器`)
+  } finally {
+    globalThis.setInterval = realSetInterval
+    globalThis.clearInterval = realClearInterval
+  }
+})
 
 // ── 摘要行 ─────────────────────────────────────────────────────
 console.log('\n[6] 摘要行')
@@ -580,6 +1307,10 @@ const summary = await mount(React.createElement(View, { view: 'summary' }))
 await check('summary 含签到与余额', () => {
   const text = summary.text()
   if (!text.includes('今日已签到') || !text.includes('$1.2345')) throw new Error(`summary = ${text}`)
+})
+await check('模型不可用时摘要也会提示', () => {
+  const text = summary.text()
+  if (!text.includes('1 个模型不可用')) throw new Error(`summary = ${text}`)
 })
 await check('summary 提示「模型 Key 待获取」', async () => {
   stateForFetch = { ...FULL_STATE, apiKey: null }
@@ -634,8 +1365,144 @@ await check('view 缺失时渲染面板', async () => {
   const view = await mount(React.createElement(View, {}))
   const text = view.text()
   view.unmount()
-  if (!text.includes('站点账号')) throw new Error('view 缺失时没有渲染面板')
+  if (!text.includes('账号池')) throw new Error('view 缺失时没有渲染面板')
 })
+
+// ── 模型切换菜单的「最新心跳」 ─────────────────────────────────
+console.log('\n[8] 模型切换菜单的最后一格')
+stateForFetch = FULL_STATE
+failMode = null
+const labelInject = labelEntry.inject()
+const provider = { id: 'agentrouter', name: 'AgentRouter' }
+const deepseek = { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }
+const carbon = { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }
+/** 拼一份 ModelSelect 传给 label 的 ownerProps。 */
+const labelProps = (overrides = {}) => ({
+  provider,
+  model: deepseek,
+  placement: 'option',
+  selected: false,
+  ...labelInject,
+  ...overrides,
+})
+
+rpcCalls.length = 0
+const optionLabel = await mount(React.createElement(labelEntry.component, labelProps()))
+await check('菜单选项：名字还在，并带最右一格心跳', () => {
+  const text = optionLabel.text()
+  if (!text.includes('DeepSeek V4.1 Flash')) throw new Error(`label = ${text}`)
+  const dot = optionLabel.container.querySelector('[data-heartbeat-tier]')
+  if (dot === null) throw new Error('没有心跳色块')
+  if (dot.getAttribute('data-heartbeat-tier') !== 'ok') throw new Error(`tier = ${dot.getAttribute('data-heartbeat-tier')}`)
+})
+await check('最后一格的 tooltip 有时间、等级和 24h 可用率', () => {
+  const dot = optionLabel.container.querySelector('[data-heartbeat-tier]')
+  const title = dot.getAttribute('title') ?? ''
+  if (!title.includes('最新心跳') || !title.includes('可用')) throw new Error(`title = ${title}`)
+  if (!title.includes('近 24 小时可用率 99.90%')) throw new Error(`title = ${title}`)
+  if (!title.includes('2023/11/15')) throw new Error(`最新一格的时间不对：${title}`)
+  if (dot.getAttribute('role') !== 'img' || dot.getAttribute('aria-label') !== title) {
+    throw new Error(`无障碍属性不对：role=${dot.getAttribute('role')} aria=${dot.getAttribute('aria-label')}`)
+  }
+})
+await check('最后一格为灰时，菜单回退到前一个非灰心跳', async () => {
+  const v = await mount(React.createElement(labelEntry.component, labelProps({ model: carbon })))
+  const dot = v.container.querySelector('[data-heartbeat-tier]')
+  const text = v.text()
+  v.unmount()
+  if (dot === null) throw new Error('没有心跳色块')
+  if (dot.getAttribute('data-heartbeat-tier') !== 'bad') throw new Error(`tier = ${dot.getAttribute('data-heartbeat-tier')}`)
+  const title = dot.getAttribute('title') ?? ''
+  if (!title.includes('完全不可用')) throw new Error(`tooltip 没显示回退后的等级：${title}`)
+  if (title.includes('无调用')) throw new Error('最后一格为灰时仍显示了「无调用」')
+  if (!text.includes('Gemini 4 Carbon')) throw new Error(`label = ${text}`)
+})
+await check('一行一个 label，但 state 只读一次（共享快照 + TTL）', () => {
+  const calls = rpcCalls.filter((call) => call.method === 'state').length
+  if (calls !== 1) throw new Error(`state 调用次数 = ${calls}`)
+})
+await check('trigger 里的常驻模型名不画色块、也不拉 state', async () => {
+  rpcCalls.length = 0
+  const v = await mount(React.createElement(labelEntry.component, labelProps({ placement: 'trigger' })))
+  const text = v.text()
+  const hasDot = v.container.querySelector('[data-heartbeat-tier]') !== null
+  v.unmount()
+  if (!text.includes('DeepSeek V4.1 Flash')) throw new Error(`label = ${text}`)
+  if (hasDot) throw new Error('trigger 里多了色块')
+  if (rpcCalls.some((call) => call.method === 'state')) throw new Error('trigger 触发了 state 读取')
+})
+await check('别的 provider 不显示我们的心跳', async () => {
+  const v = await mount(React.createElement(labelEntry.component, labelProps({ provider: { id: 'other', name: 'Other' } })))
+  const hasDot = v.container.querySelector('[data-heartbeat-tier]') !== null
+  v.unmount()
+  if (hasDot) throw new Error('别的 provider 也画了心跳')
+})
+await check('刚加入目录、还没有心跳数据的模型只显示名字', async () => {
+  const v = await mount(React.createElement(labelEntry.component, labelProps({ model: { id: 'brand-new', name: 'Brand New' } })))
+  const hasDot = v.container.querySelector('[data-heartbeat-tier]') !== null
+  const text = v.text()
+  v.unmount()
+  if (hasDot) throw new Error('没有数据的模型也画了色块')
+  if (!text.includes('Brand New')) throw new Error(`label = ${text}`)
+})
+
+// 委托：single slot 只有一个赢家。下面模拟「workbuddy -105 仍在登记里」，
+// 我们（-110）赢下 seat 后必须把它的内容继续画出来。
+function PriorLabel({ model }) { return React.createElement('span', null, `原赢家 ${model.name}`) }
+function LaterLabel({ model }) { return React.createElement('span', null, `次赢家 ${model.name}`) }
+const priorEntries = [
+  { options: { name: 'conversation.input.model.label', priority: -105 }, component: PriorLabel },
+  { options: { name: 'conversation.input.model.label', priority: -102 }, component: LaterLabel },
+]
+slotEntries.set('conversation.input.model.label', [
+  ...(slotEntries.get('conversation.input.model.label') ?? []),
+  ...priorEntries,
+])
+await check('抢下 single slot 后仍委托原赢家（-105），并追加色块', async () => {
+  const v = await mount(React.createElement(labelEntry.component, labelProps()))
+  const text = v.text()
+  const hasDot = v.container.querySelector('[data-heartbeat-tier]') !== null
+  v.unmount()
+  if (!text.includes('原赢家 DeepSeek V4.1 Flash')) throw new Error(`没画原赢家的内容：${text}`)
+  if (text.includes('次赢家')) throw new Error(`委托了更高 priority 的 entry：${text}`)
+  if (!hasDot) throw new Error('委托后没有心跳色块')
+})
+
+function ThrowingLabel() { throw new Error('委托的 label 炸了') }
+slotEntries.set('conversation.input.model.label', [
+  ...(slotEntries.get('conversation.input.model.label') ?? []).filter(entry => entry.component !== PriorLabel && entry.component !== LaterLabel),
+  { options: { name: 'conversation.input.model.label', priority: -105 }, component: ThrowingLabel },
+])
+const noisyError = console.error
+console.error = () => {}
+let boundaryView
+try {
+  boundaryView = await mount(React.createElement(labelEntry.component, labelProps({
+    model: { ...deepseek, badge: '限时' },
+  })))
+} finally {
+  console.error = noisyError
+}
+await check('委托的 label 渲染 throw 时退回宿主版式（名字 + badge），色块仍在', () => {
+  const text = boundaryView.text()
+  const hasDot = boundaryView.container.querySelector('[data-heartbeat-tier]') !== null
+  boundaryView.unmount()
+  if (!text.includes('DeepSeek V4.1 Flash') || !text.includes('限时')) throw new Error(`fallback = ${text}`)
+  if (!hasDot) throw new Error('error boundary 后没有色块')
+})
+slotEntries.set('conversation.input.model.label',
+  (slotEntries.get('conversation.input.model.label') ?? []).filter(entry => entry.component !== ThrowingLabel))
+
+await check('没有别的插件可委托时，宿主兜底版式仍显示 name + badge', async () => {
+  const v = await mount(React.createElement(labelEntry.component, labelProps({
+    placement: 'trigger',
+    model: { ...deepseek, badge: '限时' },
+  })))
+  const text = v.text()
+  v.unmount()
+  if (!text.includes('DeepSeek V4.1 Flash') || !text.includes('限时')) throw new Error(`fallback = ${text}`)
+})
+optionLabel.unmount()
 
 console.log(failures.length === 0 ? '\n全部通过' : `\n失败 ${failures.length} 项：\n- ${failures.join('\n- ')}`)
 process.exit(failures.length === 0 ? 0 : 1)

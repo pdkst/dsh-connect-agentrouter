@@ -1,11 +1,13 @@
 /**
  * AgentRouter 连接器面板（Client 半区）。
  *
- * 落点：`plugins.bundle.config`（keyed，key = 本包包名）。这是插件页里
- * 「本 bundle 自己的配置」那个位置：`view === 'summary'` 渲染成一行摘要，
- * 显示在插件卡片上；`view === 'page'` 渲染成完整面板，展开插件详情页时出现。
- * 之所以不去抢 `settings.section` 或侧栏，是因为这个插件的配置天然属于
- * 「插件」这件事，用户装完插件就在插件页找它。
+ * 两个落点：
+ * - `plugins.bundle.config`（keyed，key = 本包包名）——插件页。`view === 'summary'`
+ *   渲染成一行摘要，挂在插件卡片上；`view === 'page'` 渲染成只读面板，展开插件
+ *   详情页时出现（签到结论、账号与模型状态），并给「立即签到 / 刷新余额 /
+ *   刷新模型状态」这些日常动作。
+ * - `settings.section`（id = `agentrouter`）——DSH「设置」里的独立一页：所有配置
+ *   都在这里（账号池管理、模型 Key、模型供应商、刷新节奏与开关）。
  *
  * 数据走同源 fetch 调 Host 的 `/plugin/dsh-connect-agentrouter/rpc`：第三方
  * bundle 无法在运行时注册新的 Remote 方法，webServer 路由是官方给的插件自有
@@ -15,7 +17,7 @@
  *
  * ── 交互取舍 ─────────────────────────────────────────────────
  * 1. **先说结论**：面板顶部一行大字回答「今天登录了吗 / 余额多少」，
- *    这是用户 90% 的来访目的；配置项都在下面。
+ *    这是用户 90% 的来访目的；配置项都在「设置 → AgentRouter」里。
  * 2. **密码不回显**：Host 只返回用户名，不回传密码。要改密码就整组重填，
  *    避免「显示 ****」这种既泄露长度又没法确认的假象。
  * 3. **模型 Key 不用手贴**：登录成功后 Host 会复用/创建一个站点令牌并把
@@ -27,6 +29,9 @@
  * 6. **不弹原生框**：清除凭据用就地二次确认。
  * 7. **代理原理要写明**：站点按 UA 拦截客户端这件事必须让用户知道，
  *    否则站点改白名单后他会以为插件坏了。
+ * 8. **模型状态只显示站点给的**：可用率、延迟、心跳都来自站点「模型状态」页的
+ *    接口（`/api/user/model-status`）。读不到就明说原因并给重试入口，不拿本地
+ *    模型目录拼一份「看起来还行」的假状态——这个区块的用处正是发现模型挂了。
  */
 
 window.__ModuleLoader__.load({
@@ -74,7 +79,7 @@ window.__ModuleLoader__.load({
       if (result === null || result === undefined) return ''
       const code = result.code
       const message = typeof result.message === 'string' ? result.message : ''
-      if (code === 'NO_ACCOUNT') return '先在上面填写 AgentRouter 用户名和密码，之后每天会自动签到。'
+      if (code === 'NO_ACCOUNT') return '先在下面的账号池里添加一个 AgentRouter 账号，之后每天会自动签到。'
       if (code === 'BAD_CREDENTIALS') {
         return '用户名或密码不正确，请核对后重填。如果你一直用 GitHub 登录、从没设过站点密码，先去 AgentRouter「个人设置 → 修改密码」设一个。'
       }
@@ -88,7 +93,7 @@ window.__ModuleLoader__.load({
       }
       if (code === 'ACCESS_TOKEN_INVALID') {
         // 本站没有 access token，登录态是 session cookie；两者都可能过期，说法要覆盖到。
-        return '站点拒绝了登录会话（已过期或无效）。请在上面重新保存一次账号密码，再点「自动获取模型 Key」。'
+        return '站点拒绝了登录会话（已过期或无效）。请在这个账号的编辑弹窗里重新保存一次账号密码，再点「自动获取模型 Key」。'
       }
       if (code === 'SESSION_INVALID') {
         return '站点登录成功但没下发会话（cookie），插件拿不到你的令牌列表。可以到 agentrouter.org/console/token 手动建一个令牌，粘到下面的输入框里兜底。'
@@ -162,6 +167,103 @@ window.__ModuleLoader__.load({
       const hours = Math.floor(minutes / 60)
       if (hours < 24) return `${hours} 小时前`
       return `${Math.floor(hours / 24)} 天前`
+    }
+
+    // ── 模型状态文案 ───────────────────────────────────────────
+    // 说明词与站点页面保持一致：用户可能两边对照着看，用词不同会增加理解成本。
+
+    /** 单格心跳的等级。 */
+    const TIER_LABELS = {
+      ok: '可用',
+      warn: '轻微异常',
+      degraded: '明显异常',
+      severe: '严重异常',
+      bad: '完全不可用',
+      none: '无调用',
+    }
+    /** 模型的整体状态。 */
+    const MODEL_STATUS_LABELS = {
+      operational: '正常',
+      degraded: '降级',
+      down: '不可用',
+      no_traffic: '无流量',
+    }
+    /** 状态对应的徽标色调（`undefined` 走中性灰）。 */
+    const MODEL_STATUS_TONES = {
+      operational: 'ok',
+      degraded: 'warn',
+      down: 'error',
+      no_traffic: undefined,
+    }
+    // 设置页的思考等级选项。真正的候选列表由 Host 给，这里只把等级翻成中文说明。
+    const REASONING_EFFORT_LABELS = {
+      off: 'off（关闭，不发送思考参数）',
+      minimal: 'minimal（最低）',
+      low: 'low（低）',
+      medium: 'medium（中）',
+      high: 'high（高）',
+      xhigh: 'xhigh（很高）',
+      max: 'max（最高）',
+    }
+    const REASONING_EFFORT_FALLBACK_LEVELS = ['', ...Object.keys(REASONING_EFFORT_LABELS)]
+    /** 心跳/状态点颜色，全部走主题 token，跟随宿主明暗切换。 */
+    const TIER_COLORS = {
+      ok: 'var(--dsw-alias-state-success-primary)',
+      warn: 'var(--dsw-alias-state-warn-primary)',
+      degraded: 'var(--dsw-alias-state-warn-primary)',
+      severe: 'var(--dsw-alias-state-error-primary)',
+      bad: 'var(--dsw-alias-state-error-primary)',
+      none: 'var(--dsw-alias-state-idle-primary)',
+    }
+
+    /**
+     * 百分比。站点给的就是 0–100 的数；null 表示窗口内没有样本，显示占位。
+     * @param {unknown} value - 原始值。
+     * @returns {string} 展示文本。
+     */
+    function formatPercent(value) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
+      return `${value.toFixed(2)}%`
+    }
+
+    /**
+     * 毫秒延迟。0 与 null 都表示「没有可用样本」——显示成 `0 ms` 会让人以为
+     * 模型快得离谱，其实是没调用。
+     * @param {unknown} value - 原始值。
+     * @returns {string} 展示文本。
+     */
+    function formatLatency(value) {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return '—'
+      return `${Math.round(value)} ms`
+    }
+
+    /**
+     * 心跳条：一格对应 `bucketSeconds` 秒。
+     *
+     * 时间要按下标算：站点只给第一格的起始时间与格子宽度，
+     * 第 i 格 = `(heartbeatStart + i * bucketSeconds) * 1000`。
+     * @param {any} model - 一条模型状态。
+     * @param {number} bucketSeconds - 每格秒数。
+     * @param {string} timeZone - 展示用时区。
+     * @returns {any} 渲染节点。
+     */
+    function heartbeatBar(model, bucketSeconds, timeZone) {
+      const cells = Array.isArray(model?.heartbeat) ? model.heartbeat : []
+      if (cells.length === 0) return h('span', { style: S.heroSub }, '—')
+      const start = typeof model?.heartbeatStart === 'number' ? model.heartbeatStart : null
+      return h('span', { style: S.heartbeat },
+        cells.map((tier, index) => {
+          const at = start === null
+            ? ''
+            : `${formatTime(new Date((start + index * bucketSeconds) * 1000).toISOString(), timeZone)} · `
+          return h('span', {
+            key: `${index}-${tier}`,
+            title: `${at}${TIER_LABELS[tier] ?? tier}`,
+            // 等分宽度：`flex-basis: 0` 会盖过 `width`，所以顺手把 width 置 auto，
+            // 不然 72 格 × 7px 的旧定宽语义会让人误解。
+            style: { ...S.heartbeatCell(tier), flex: '1 1 0', minWidth: 2, width: 'auto' },
+          })
+        }))
     }
 
     // ── 样式 ───────────────────────────────────────────────────
@@ -272,9 +374,11 @@ window.__ModuleLoader__.load({
         lineHeight: 1.55,
         border: '1px solid ' + (tone === 'error'
           ? 'var(--dsw-alias-state-error-primary)'
-          : 'var(--dsw-alias-border-l1)'),
+          : tone === 'warn' ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-border-l1)'),
         background: 'var(--dsw-alias-bg-layer-2)',
-        color: tone === 'error' ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-secondary)',
+        color: tone === 'error'
+          ? 'var(--dsw-alias-state-error-primary)'
+          : tone === 'warn' ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-secondary)',
       }),
       badge: (tone) => ({
         fontSize: 11,
@@ -283,7 +387,9 @@ window.__ModuleLoader__.load({
         border: '1px solid var(--dsw-alias-border-l1)',
         color: tone === 'ok'
           ? 'var(--dsw-alias-state-success-primary)'
-          : tone === 'warn' ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-secondary)',
+          : tone === 'warn'
+            ? 'var(--dsw-alias-state-warn-primary)'
+            : tone === 'error' ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-secondary)',
         background: 'var(--dsw-alias-bg-layer-2)',
         whiteSpace: 'nowrap',
       }),
@@ -301,6 +407,29 @@ window.__ModuleLoader__.load({
         borderBottom: '1px solid var(--dsw-alias-border-l1)',
         verticalAlign: 'top',
       },
+      // 每个模型一块（见「模型状态」区块的说明）：块与块之间一条细线。
+      statusRow: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 4,
+        padding: '10px 0 12px',
+        borderBottom: '1px solid var(--dsw-alias-border-l1)',
+      },
+      // 心跳条：每格等高、等分整行宽度，颜色表示等级。
+      // 为什么不用固定宽度：24 小时窗口默认 72 格，固定 7px + 间距要 600px 以上；
+      // 等分后格子随容器伸缩，窄面板也能一眼看完整条，不会横向滚动。
+      heartbeat: { display: 'flex', gap: 1, alignItems: 'stretch', width: '100%', height: 18 },
+      heartbeatCell: (tier) => ({
+        display: 'inline-block',
+        width: 7,
+        height: 18,
+        borderRadius: 2,
+        background: TIER_COLORS[tier] ?? TIER_COLORS.none,
+      }),
+      tileRow: { display: 'flex', gap: 24, flexWrap: 'wrap' },
+      tile: { display: 'flex', flexDirection: 'column', gap: 2 },
+      tileValue: { fontSize: 18, fontWeight: 600, fontVariantNumeric: 'tabular-nums' },
+      tileLabel: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' },
       summary: {
         fontSize: 12,
         color: 'var(--dsw-alias-label-secondary)',
@@ -309,6 +438,92 @@ window.__ModuleLoader__.load({
         flexWrap: 'wrap',
         alignItems: 'center',
       },
+      // 账号池：一个账号一张卡，窄面板下也能自然换行。
+      pool: { display: 'flex', flexDirection: 'column', gap: 10 },
+      accountCard: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+        padding: '10px 12px',
+        borderRadius: 8,
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'var(--dsw-alias-bg-layer-2)',
+      },
+      accountHead: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+      accountName: { fontSize: 13, fontWeight: 600, wordBreak: 'break-all' },
+      accountBalance: {
+        marginLeft: 'auto',
+        fontSize: 15,
+        fontWeight: 600,
+        fontVariantNumeric: 'tabular-nums',
+      },
+      accountMeta: {
+        display: 'flex',
+        gap: 10,
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        fontSize: 11,
+        color: 'var(--dsw-alias-label-secondary)',
+      },
+      accountToggle: {
+        display: 'flex',
+        gap: 6,
+        alignItems: 'center',
+        fontSize: 12,
+        color: 'var(--dsw-alias-label-secondary)',
+      },
+      // 账号弹窗里的模型 Key 区域：与账号密码分开，但归属清楚。
+      keyBox: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+        padding: '9px 10px',
+        borderRadius: 6,
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'var(--dsw-alias-bg-base)',
+      },
+      keyHead: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+      keyTitle: { fontSize: 12, fontWeight: 600 },
+      // 弹窗：遮罩铺满视口，卡片在窄面板里也能自适应；不做 portal（宿主没有 ReactDOM 可用）。
+      modalOverlay: {
+        position: 'fixed',
+        inset: 0,
+        zIndex: 1000,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 16,
+        boxSizing: 'border-box',
+        background: 'rgba(0, 0, 0, 0.45)',
+      },
+      modal: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 12,
+        width: 'min(440px, 100%)',
+        maxHeight: '90vh',
+        overflow: 'auto',
+        padding: 16,
+        boxSizing: 'border-box',
+        borderRadius: 12,
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-primary)',
+        boxShadow: '0 20px 50px rgba(0, 0, 0, 0.28)',
+      },
+      modalHead: { display: 'flex', alignItems: 'center', gap: 8 },
+      modalTitle: { fontSize: 15, fontWeight: 600 },
+      modalClose: {
+        marginLeft: 'auto',
+        padding: '2px 7px',
+        border: 'none',
+        background: 'transparent',
+        color: 'var(--dsw-alias-label-secondary)',
+        fontSize: 20,
+        lineHeight: 1,
+        cursor: 'pointer',
+      },
+      modalFooter: { display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' },
     }
 
     // ── 小组件 ─────────────────────────────────────────────────
@@ -338,27 +553,343 @@ window.__ModuleLoader__.load({
       }, isBusy ? h('span', null, children, '（处理中…）') : children)
     }
 
-    // ── 主面板 ─────────────────────────────────────────────────
+    // ── 模型切换菜单的「最新心跳」 ───────────────────────────────
+    // 面板里的 72 格是历史；切换菜单的每行只放最后一格（最新状态），
+    // 选模型时不用先打开插件详情页。数据来自同一份 Host state 的
+    // modelStatus，不额外请求站点。
+    //
+    // 菜单是宿主（ModelSelect）画的，Panel 的 state 到不了那里；每行
+    // 的名字走 `conversation.input.model.label` 这个 single slot，所以
+    // 只能登记进这个 slot。下面几段都在处理「宿主环境已经有人占了它」。
+
+    const MODEL_LABEL_SLOT = 'conversation.input.model.label'
+
+    /**
+     * single slot 的 priority 越小越先渲染（只渲染第一个赢家）：
+     * 0 是默认值，会静默输给已有的登记（不报错也看不见）；和已有的
+     * 同值会 throw。写死 -110 是因为当前环境里 dsh-connect-workbuddy
+     * 是 -105、dsh-connect-trae 是 -102——只需要比这两家再低一点；
+     * -1000 这类极端值会把以后所有正常取值的插件永远压在后面。
+     * 若将来别家更低，最坏结果只是这一格色块不显示，菜单本身不受影响。
+     */
+    const MODEL_LABEL_PRIORITY = -110
+
+    /**
+     * 菜单 label 共享的快照。
+     *
+     * 为什么放模块级：菜单里一行一个 label，10 个模型会挂 10 个组件；
+     * 各自 rpc('state') 就会打 10 次。这里只留一份结果和一个 in-flight
+     * 请求，所有 label 订阅它，state 回来时一起重渲染。
+     */
+    const MODEL_LABEL_TTL_MS = 15000
+    const modelLabelWatch = {
+      snapshot: null,
+      inFlight: null,
+      requestedAt: 0,
+      listeners: new Set(),
+    }
+
+    /**
+     * 一个模型的「最近一次有效心跳」。站点会在最近一格画灰（none = 窗口内无调用），
+     * 直接拿最后一格展示会把明明刚成功过的模型显示成灰色；所以从后往前找第一个
+     * 非灰格，全灰或没有心跳时才回落为最后一格。
+     * @param {any} model - `state.modelStatus.models` 里的一项。
+     * @param {number} bucketSeconds - 每格多少秒。
+     * @returns {{ tier: string, index: number, at: number | null, successRate: number | null } | null}
+     */
+    function latestHeartbeatOf(model, bucketSeconds) {
+      const heartbeat = Array.isArray(model?.heartbeat) ? model.heartbeat : []
+      if (heartbeat.length === 0) return null
+      let index = heartbeat.length - 1
+      while (index >= 0 && (typeof heartbeat[index] !== 'string' || heartbeat[index] === '' || heartbeat[index] === 'none')) {
+        index -= 1
+      }
+      if (index < 0) index = heartbeat.length - 1
+      const tier = heartbeat[index]
+      if (typeof tier !== 'string' || tier === '') return null
+      const start = Number(model?.heartbeatStart)
+      const at = Number.isFinite(start) && Number.isFinite(bucketSeconds) && bucketSeconds > 0
+        ? (start + index * bucketSeconds) * 1000
+        : null
+      const successRate = typeof model?.successRate24h === 'number' && Number.isFinite(model.successRate24h)
+        ? model.successRate24h
+        : null
+      return { tier, index, at, successRate }
+    }
+
+    /**
+     * 从 Host state 摘出菜单真正需要的最小快照：每个模型最近一次有效心跳
+     * （最后一格为灰时回退到前一个非灰状态，与面板里的文字保持一致）。
+     * @param {any} state - `state` RPC 的返回。
+     * @returns {{ providerId: string, timeZone: string | undefined, cells: any }} 快照。
+     */
+    function modelLabelSnapshotOf(state) {
+      const bucketSeconds = Number(state?.modelStatus?.bucketSeconds)
+      const timeZone = typeof state?.timeZone === 'string' && state.timeZone !== '' ? state.timeZone : undefined
+      const cells = Object.create(null)
+      const list = Array.isArray(state?.modelStatus?.models) ? state.modelStatus.models : []
+      for (const model of list) {
+        if (model === null || typeof model !== 'object' || typeof model.name !== 'string') continue
+        const cell = latestHeartbeatOf(model, bucketSeconds)
+        if (cell === null) continue
+        cells[model.name] = { tier: cell.tier, at: cell.at, successRate: cell.successRate }
+      }
+      return {
+        providerId: typeof state?.provider?.id === 'string' ? state.provider.id : '',
+        timeZone,
+        cells,
+      }
+    }
+
+    /**
+     * 拉一次 state 并通知正在显示的 label。
+     * 失败静默：心跳只是一格颜色，绝不能因为它读不到就让菜单每行失去名字。
+     */
+    function refreshModelLabelWatch() {
+      if (modelLabelWatch.inFlight !== null) return
+      if (Date.now() - modelLabelWatch.requestedAt < MODEL_LABEL_TTL_MS) return
+      modelLabelWatch.requestedAt = Date.now()
+      modelLabelWatch.inFlight = rpc('state')
+        .then((state) => {
+          modelLabelWatch.snapshot = modelLabelSnapshotOf(state)
+          for (const listener of [...modelLabelWatch.listeners]) listener(modelLabelWatch.snapshot)
+        })
+        .catch(() => {})
+        .then(() => { modelLabelWatch.inFlight = null })
+    }
+
+    /**
+     * 订阅共享快照。`enabled === false` 时不发 RPC：trigger 是整个输入区
+     * 常驻的模型名，而色块只在菜单里显示，没必要为它拉数据。
+     */
+    function useModelLabelWatch(enabled) {
+      const [snapshot, setSnapshot] = useState(modelLabelWatch.snapshot)
+      useEffect(() => {
+        if (!enabled) return undefined
+        const listener = (next) => setSnapshot(next)
+        modelLabelWatch.listeners.add(listener)
+        // 挂载前可能已有别的 label 拉回来的快照，先同步一次再决定要不要拉。
+        setSnapshot(modelLabelWatch.snapshot)
+        refreshModelLabelWatch()
+        return () => { modelLabelWatch.listeners.delete(listener) }
+      }, [enabled])
+      return snapshot
+    }
+
+    /**
+     * 找「没有我们时本会赢」的那一家：priority 升序的第一个。
+     *
+     * 带 store / locale 或带参数 inject 的 entry 不委托——它依赖的注入面
+     * 我们替它造不出来，硬画会出错。dsh-connect-workbuddy 的 label 没有
+     * inject，dsh-connect-trae 的 inject 零参数，两家都可以委托。
+     */
+    function previousModelLabelEntry(slots) {
+      let entries
+      try {
+        entries = slots.entries(MODEL_LABEL_SLOT)
+      } catch {
+        return undefined
+      }
+      if (!Array.isArray(entries)) return undefined
+      return entries
+        .filter((entry) => entry?.component !== undefined && entry.component !== ModelHeartbeatLabel)
+        .filter((entry) => (entry.options?.priority ?? 0) > MODEL_LABEL_PRIORITY)
+        .filter((entry) => entry.locale === undefined && entry.store === undefined)
+        .filter((entry) => entry.inject === undefined || entry.inject.length === 0)
+        .sort((left, right) => (left.options?.priority ?? 0) - (right.options?.priority ?? 0))[0]
+    }
+
+    /**
+     * 把原赢家连同它自己的 inject 面（比如 trae 的 renderNext）画出来。
+     * 这一步是「不弄丢别人已有效果」的全部：single slot 只画赢家，我们
+     * 赢了以后 workbuddy 的倍率、限时标记、加载状态就没人画了。
+     */
+    function renderPreviousModelLabel(slots, ownerProps) {
+      const entry = previousModelLabelEntry(slots)
+      if (entry === undefined) return undefined
+      try {
+        const injected = typeof entry.inject === 'function' ? entry.inject() : {}
+        return h(entry.component, { ...ownerProps, ...injected })
+      } catch {
+        return undefined
+      }
+    }
+
+    /** 宿主 badge 的四种 tone，取色遵循宿主的 Tag 组件。 */
+    const HOST_BADGE_STYLES = {
+      neutral: { color: 'var(--dsw-alias-label-secondary)', background: 'var(--dsw-alias-bg-module-platform)' },
+      info: {
+        color: 'var(--dsw-alias-state-business-primary)',
+        background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent)',
+      },
+      success: {
+        color: 'var(--dsw-alias-state-success-primary)',
+        background: 'color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent)',
+      },
+      warning: {
+        color: 'var(--dsw-alias-state-warn-primary)',
+        background: 'color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent)',
+      },
+    }
+
+    /**
+     * 读宿主 badge。它是别的插件给的目录数据，形状完全不可信：不是 string
+     * 或语言表、tone 未知、text 为空，都当「没有 badge」，绝不 throw。
+     */
+    function readHostBadge(badge) {
+      if (typeof badge === 'string') {
+        const text = badge.trim()
+        return text === '' ? undefined : { label: text, tone: 'neutral' }
+      }
+      if (badge === null || typeof badge !== 'object') return undefined
+      if (typeof badge.text === 'string') {
+        const text = badge.text.trim()
+        return text === '' ? undefined : { label: text, tone: HOST_BADGE_STYLES[badge.tone] ? badge.tone : 'neutral' }
+      }
+      if (badge.text !== null && typeof badge.text === 'object') {
+        let tag = 'en'
+        try { if (typeof navigator !== 'undefined' && navigator.language) tag = String(navigator.language).toLowerCase() } catch {}
+        const table = badge.text
+        const candidates = [table[tag], tag.split('-')[0], table.en]
+        for (const candidate of candidates) {
+          if (typeof candidate === 'string' && candidate.trim() !== '') {
+            return { label: candidate.trim(), tone: HOST_BADGE_STYLES[badge.tone] ? badge.tone : 'neutral' }
+          }
+        }
+      }
+      return undefined
+    }
+
+    /** 宿主自己「名字 + model.badge」的兜底版式（trigger 是 badge 在前，菜单在后）。 */
+    function HostModelLabel({ model, placement }) {
+      const name = typeof model?.name === 'string' ? model.name : ''
+      const badge = readHostBadge(model?.badge)
+      if (badge === undefined) return h('span', null, name)
+      const badgeNode = h('span', {
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          flex: 'none',
+          padding: '1px 8px',
+          borderRadius: 999,
+          fontSize: 11,
+          lineHeight: '17px',
+          fontWeight: 500,
+          whiteSpace: 'nowrap',
+          ...HOST_BADGE_STYLES[badge.tone],
+        },
+      }, badge.label)
+      const nameNode = h('span', {
+        style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' },
+      }, name)
+      return h('span', {
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 4,
+          maxWidth: '100%',
+          whiteSpace: 'nowrap',
+          verticalAlign: 'baseline',
+        },
+      }, placement === 'trigger' ? badgeNode : nameNode, placement === 'trigger' ? nameNode : badgeNode)
+    }
+
+    /** 委托来的 label 若渲染时 throw，退到宿主版式；整个 single cell 不能因此被 React 卸掉。 */
+    class ModelLabelBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { failed: false }
+      }
+      static getDerivedStateFromError() { return { failed: true } }
+      componentDidUpdate(previous) {
+        if (previous.resetKey !== this.props.resetKey && this.state.failed) this.setState({ failed: false })
+      }
+      render() {
+        return this.state.failed ? this.props.fallback : this.props.children
+      }
+    }
+
+    /** 菜单 label 的包裹层：inline-flex 保证色块与名字垂直居中，截断仍由内层负责。 */
+    const MODEL_LABEL_WRAP = {
+      display: 'inline-flex',
+      alignItems: 'center',
+      minWidth: 0,
+      maxWidth: '100%',
+      verticalAlign: 'baseline',
+    }
+
+    /**
+     * 最新一格的颜色块。只有 provider 与 model 都在快照里才画；没有数据就
+     * 完全不加东西，退回「只有名字」——不能拿 unavailable 冒充一个状态。
+     */
+    function modelHeartbeatSquare(watch, provider, model) {
+      if (watch === null || watch === undefined) return null
+      if (watch.providerId === '' || watch.providerId !== provider?.id) return null
+      const cell = watch.cells?.[model?.id]
+      if (cell === undefined) return null
+
+      const parts = ['最新心跳']
+      if (cell.at !== null) parts.push(formatTime(new Date(cell.at).toISOString(), watch.timeZone))
+      parts.push(TIER_LABELS[cell.tier] ?? cell.tier)
+      if (cell.successRate !== null) parts.push(`近 24 小时可用率 ${formatPercent(cell.successRate)}`)
+      const title = parts.join(' · ')
+
+      return h('span', {
+        role: 'img',
+        'aria-label': title,
+        title,
+        'data-heartbeat-tier': cell.tier,
+        style: {
+          display: 'inline-block',
+          flex: 'none',
+          width: 8,
+          height: 8,
+          marginLeft: 6,
+          borderRadius: 2,
+          background: TIER_COLORS[cell.tier] ?? TIER_COLORS.none,
+          verticalAlign: 'middle',
+        },
+      })
+    }
+
+    /**
+     * 菜单每一行的 label：原赢家的内容 + 最新一格心跳。
+     * trigger（输入框里常驻的模型名）只委托原内容、不画色块：色块是给
+     * 「模型切换窗口」的，别让输入区无端多一个点。
+     */
+    function ModelHeartbeatLabel(props) {
+      const { provider, model, placement, selected } = props
+      const watch = useModelLabelWatch(placement !== 'trigger')
+      const previous = typeof props.renderPreviousLabel === 'function'
+        ? props.renderPreviousLabel({ provider, model, placement, selected })
+        : undefined
+      const fallback = h(HostModelLabel, { model, placement })
+      const delegated = previous === undefined
+        ? fallback
+        : h(ModelLabelBoundary, { resetKey: previous.type, fallback }, previous)
+      const square = placement === 'trigger' ? null : modelHeartbeatSquare(watch, provider, model)
+      return h('span', { style: MODEL_LABEL_WRAP }, delegated, square)
+    }
+
+    // ── 插件页：状态与日常动作 ─────────────────────────────────
+    /**
+     * `plugins.bundle.config` 的 page 视图。
+     * 这里只回答「今天签到没有、余额多少、账号和模型状态怎么样」，并提供
+     * 立即签到 / 刷新余额 / 刷新模型状态这些日常动作。所有配置（账号池管理、
+     * 模型 Key、模型供应商、刷新节奏、开关）都在下面的 SettingsPage 里。
+     */
     function Panel() {
       const [state, setState] = useState(null)
       const [loadError, setLoadError] = useState('')
       const [actionError, setActionError] = useState('')
       const [notice, setNotice] = useState('')
       const [busy, setBusy] = useState('')
-      const [username, setUsername] = useState('')
-      const [password, setPassword] = useState('')
-      const [apiKey, setApiKey] = useState('')
-      const [confirmClear, setConfirmClear] = useState('')
-      const [showModels, setShowModels] = useState(false)
-      const [showAdvanced, setShowAdvanced] = useState(false)
       const [showHistory, setShowHistory] = useState(false)
+      const [statusError, setStatusError] = useState('')
+      const [balanceRefreshing, setBalanceRefreshing] = useState(false)
       const mounted = useRef(true)
 
       useEffect(() => () => { mounted.current = false }, [])
-
-      // 用户名只在首屏回填一次：放进 refresh 会让用户清空输入框准备换账号时，
-      // 被后台刷新静默填回旧值。
-      const hydrated = useRef(false)
 
       const refresh = useCallback(async () => {
         try {
@@ -366,10 +897,6 @@ window.__ModuleLoader__.load({
           if (!mounted.current) return
           setState(next)
           setLoadError('')
-          if (!hydrated.current && typeof next?.account?.username === 'string') {
-            setUsername(next.account.username)
-            hydrated.current = true
-          }
         } catch (error) {
           if (!mounted.current) return
           setLoadError(error instanceof Error ? error.message : String(error))
@@ -377,11 +904,19 @@ window.__ModuleLoader__.load({
       }, [])
 
       useEffect(() => { refresh() }, []) // eslint-disable-line react-hooks/exhaustive-deps
+      /**
+       * 模型状态由 Host 每 5 分钟刷新一次；面板停在打开状态时也要把新结果读进来，
+       * 否则用户看到的还是打开页面那一刻的旧状态。30 秒轮询只在面板挂载期间运行。
+       */
+      useEffect(() => {
+        const timer = setInterval(() => { refresh() }, 30000)
+        return () => clearInterval(timer)
+      }, [refresh])
 
       /**
        * 统一包一层：清空旧提示、置 busy、成功后刷新。
        * @param {string} key - 正在进行的动作标识。
-       * @param {() => Promise<any>} run - 动作。
+       * @param {() => Promise<any>} fn - 动作。
        */
       const run = useCallback(async (key, fn, successText) => {
         setBusy(key)
@@ -401,22 +936,19 @@ window.__ModuleLoader__.load({
         }
       }, [refresh])
 
-      const onSaveAccount = () => run('account', async () => {
-        await rpc('saveAccount', { username, password })
-        setPassword('')
-      }, '账号已保存，之后每天会自动签到')
+      /** 把一条签到结果打成一句人话，账号卡片的「最近结果」用。 */
+      const describeResult = (result) => {
+        if (result === null || result === undefined) return '还没有签到记录'
+        const when = typeof result.at === 'string' ? relativeTime(result.at) : ''
+        if (result.ok !== true) {
+          return `${when} 失败：${result.message || explainError(result) || '未知原因'}`.trim()
+        }
+        return `${when} ${result.message || '签到成功'}`.trim()
+      }
 
-      const onClearAccount = () => run('clearAccount', async () => {
-        await rpc('clearAccount')
-        setUsername('')
-        setPassword('')
-        setConfirmClear('')
-      }, '已删除保存的账号')
-
-      const onCheckIn = () => run('checkIn', async () => {
-        const result = await rpc('checkInNow')
-        return result
-      }, (result) => {
+      const onCheckInAccount = (account) => run(`checkIn:${account.id}`, () => rpc('checkInNow', {
+        accountId: account.id,
+      }), (result) => {
         const attempt = result?.result
         if (attempt?.ok === true) {
           const base = attempt.message || '签到完成'
@@ -425,59 +957,73 @@ window.__ModuleLoader__.load({
           if (key?.ok === true && key.skipped !== true) return `${base}；${key.message}`
           return base
         }
-        return attempt?.message || '签到没有成功，见下方说明'
+        throw new Error(attempt?.message || '签到没有成功，见下方说明')
       })
 
-      // 自动取 Key：用已保存的账号登录站点 → 复用/创建专用令牌 → 存进凭据库。
-      // 成功也不回显 key，只显示掩码。
-      const onAcquireKey = () => run('acquireKey', async () => {
-        const result = await rpc('acquireApiKey')
-        setApiKey('')
+      const onRefreshAccount = (account) => run(`balance:${account.id}`, async () => {
+        const result = await rpc('refreshBalance', { accountId: account.id })
+        if (result?.ok === false) throw new Error(result.message || '刷新余额失败')
         return result
-      }, (result) => result?.message || '已自动获取模型 Key')
+      }, (result) => `「${account.username}」余额已刷新：${formatBalance(result?.balance ?? null)}`)
 
-      const onSaveKey = () => run('apiKey', async () => {
-        await rpc('saveApiKey', { apiKey })
-        setApiKey('')
-      }, 'API Key 已保存')
+      const onCheckInAll = () => run('checkInAll', () => rpc('checkInAll'), (result) => {
+        const results = Array.isArray(result?.results) ? result.results : []
+        const failed = results.filter(entry => entry?.ok === false).length
+        return failed === 0
+          ? `已尝试 ${results.length} 个账号，都成功了`
+          : `已尝试 ${results.length} 个账号，其中 ${failed} 个失败，见卡片上的说明`
+      })
 
-      const onClearKey = () => run('clearKey', async () => {
-        await rpc('clearApiKey')
-        setConfirmClear('')
-      }, '已删除 API Key')
+      const onRefreshAll = () => run('balanceAll', async () => {
+        const result = await rpc('refreshBalance', { all: true })
+        const failed = (result?.results ?? []).filter(entry => entry?.ok === false).length
+        if (failed > 0) throw new Error(`有 ${failed} 个账号余额没能刷新，见卡片上的说明`)
+        return result
+      }, '所有账号的余额已刷新')
 
-      // 验证通过就顺手存下来：否则用户看到「可用」会以为配好了，实际没落库，
-      // 模型调用全是 401，而「保存 Key」还要再点一次。
-      const onTestKey = () => run('test', async () => {
-        const candidate = apiKey.trim()
-        const result = await rpc('testApiKey', { apiKey: candidate !== '' ? candidate : undefined })
-        if (result?.ok === true && candidate !== '') {
-          await rpc('saveApiKey', { apiKey: candidate })
-          setApiKey('')
-          return { ...result, saved: true }
+      // 模型状态在面板底部，报错也写在区块里：放到顶部提示用户得先往下找才能对上。
+      const onRefreshModelStatus = async () => {
+        setBusy('modelStatus')
+        setStatusError('')
+        setNotice('')
+        try {
+          await rpc('refreshModelStatus')
+          if (mounted.current) await refresh()
+        } catch (error) {
+          if (mounted.current) setStatusError(error instanceof Error ? error.message : String(error))
+        } finally {
+          if (mounted.current) setBusy('')
         }
-        return result
-      }, (result) => {
-        if (result?.ok !== true) throw new Error(result?.message || 'API Key 验证失败')
-        return result.saved === true
-          ? `${result.message}；已自动保存`
-          : result.message
-      })
+      }
 
-      const onRefreshModels = () => run('models', async () => {
-        const result = await rpc('refreshModels')
-        return result
-      }, (result) => `已从站点同步 ${result?.models?.length ?? 0} 个模型`)
-
-      const onToggleCheckIn = () => run('toggleCheckIn', async () => {
-        const result = await rpc('setCheckInEnabled', { enabled: !(state.schedule?.enabled !== false) })
-        return result
-      }, (result) => result?.enabled === true ? '已开启自动签到' : '已暂停自动签到（仍可手动签到）')
-
-      const onToggleProvider = () => run('toggle', async () => {
-        const result = await rpc('setEnabled', { enabled: !state.provider.enabled })
-        return result
-      }, (result) => result?.enabled === true ? '已启用模型供应商' : '已停用模型供应商（签到不受影响）')
+      // 余额自动刷新：只在这个面板挂载期间跑。
+      // 进入面板立刻刷一次（用户来这多半就是看余额），之后按设置里的间隔重复；
+      // 离开面板由 cleanup 停掉定时器，不在页面时不会再发刷新请求。
+      // 模型目录的后台定时刷新在 Host 侧（lib/service.js），与面板是否打开无关。
+      const balanceMinutes = Math.max(1, Number(state?.settings?.balanceRefreshMinutes) || 3)
+      const poolHasAccounts = Array.isArray(state?.accounts) && state.accounts.length > 0
+      useEffect(() => {
+        if (!poolHasAccounts) return undefined
+        let cancelled = false
+        const tick = async () => {
+          if (cancelled) return
+          if (mounted.current) setBalanceRefreshing(true)
+          try {
+            const result = await rpc('refreshBalance', { all: true })
+            if (!cancelled && mounted.current && result?.state) setState(result.state)
+          } catch {
+            // 静默：自动刷新失败不打断用户正在做的事，卡片上的「最近结果」会体现。
+          } finally {
+            if (!cancelled && mounted.current) setBalanceRefreshing(false)
+          }
+        }
+        void tick()
+        const timer = setInterval(tick, balanceMinutes * 60000)
+        return () => {
+          cancelled = true
+          clearInterval(timer)
+        }
+      }, [balanceMinutes, poolHasAccounts])
 
       if (loadError !== '' && state === null) {
         return h('div', { style: S.root },
@@ -498,12 +1044,27 @@ window.__ModuleLoader__.load({
       const accountSet = state.account !== null
       const keySet = state.apiKey !== null
       const providerOk = state.provider?.registered === true
+      const accounts = Array.isArray(state.accounts) ? state.accounts : []
       // 「登录过」和「额度到账」分开判断：站点没返回 checked_in 时两者会不一致，
       // 混用会让用户看到绿点却发现余额没涨。
       const credited = state.creditedToday === true
       const loggedIn = state.checkedInToday === true
       const needsFirstRun = !accountSet || !keySet
       const schedule = state.schedule ?? {}
+      // 模型状态：站点看板最近一次快照，没读过就是 null。
+      const modelStatus = state.modelStatus ?? null
+      const statusModels = Array.isArray(modelStatus?.models) ? modelStatus.models : []
+      const statusTiles = modelStatus?.tiles ?? null
+      const modelsUp = typeof statusTiles?.modelsUp === 'number' ? statusTiles.modelsUp : null
+      const modelsTotal = typeof statusTiles?.modelsTotal === 'number' ? statusTiles.modelsTotal : null
+      // 顶部徽标只用站点给的汇总数字；没给就不猜。
+      const statusOverall = modelsUp !== null && modelsTotal !== null && modelsTotal > 0
+        ? modelsUp === modelsTotal
+          ? { label: '全部可用', tone: 'ok' }
+          : modelsUp > 0
+            ? { label: `${modelsTotal - modelsUp} 个异常`, tone: 'warn' }
+            : { label: '全部不可用', tone: 'error' }
+        : null
 
       // 三档结论，别让「已登录但未确认到账」冒充「已签到」。
       const heroTitle = credited
@@ -516,10 +1077,10 @@ window.__ModuleLoader__.load({
       const heroSub = credited
         ? `签到日期 ${state.lastSuccessDate}（${timeZoneLabel(state.timeZone)}）`
         : loggedIn
-          ? '登录成功了，但站点没告诉我们额度有没有增加。若余额连续两天不变，点「立即签到」再确认一次，或到站点看今日用量。'
+          ? '登录成功了，但站点没告诉我们额度是不是增加了。若余额连续两天不变，点「立即签到」再确认一次，或到站点看今日用量。'
           : accountSet
             ? `插件每 ${schedule.tickMinutes ?? 5} 分钟检查一次，今天没成功就自动登录；也可以现在手动签一次`
-            : '填写 AgentRouter 用户名和密码后，插件每天自动签到'
+            : '到「设置 → AgentRouter」添加 AgentRouter 账号后，插件每天自动签到'
 
       return h('div', { style: S.root },
 
@@ -551,20 +1112,11 @@ window.__ModuleLoader__.load({
 
         // ── 首次配置引导 ───────────────────────────────────────
         needsFirstRun
-          ? h('div', { style: S.section },
-            h('div', { style: S.sectionTitle }, '三步用起来'),
-            h('ol', { style: { margin: '4px 0 0', paddingLeft: 20, fontSize: 12, lineHeight: 1.8 } },
-              h('li', null,
-                '填 AgentRouter 用户名和密码 → ',
-                h('strong', null, '保存账号'),
-                '（用于每天自动登录领额度，也用于自动获取模型 Key）'),
-              h('li', null,
-                '点「自动获取模型 Key」→ ',
-                h('strong', null, '插件登录站点、复用或创建一个专用令牌'),
-                '并把 key 存进凭据库（不想自动获取也可以手动粘一个兜底）'),
-              h('li', null, '点「立即签到」确认一次，看到余额就算通了')),
-            h('p', { style: { ...S.sectionHint, margin: '8px 0 0' } },
-              '账号密码只用来登录站点，模型 Key 才是调用模型用的凭据。两者插件都会存进 DSH 的凭据库；每次登录成功后，模型 Key 也会自动确认一遍是否仍然可用。'))
+          ? h(Notice, null,
+            h('div', null,
+              h('div', null, '还没有完成配置：账号池和模型 Key 都在「设置 → AgentRouter」里管理。'),
+              h('div', { style: { marginTop: 4 } },
+                '到设置里添加 AgentRouter 账号、获取模型 Key，再回来点「立即签到」。')))
           : null,
 
         // ── 上次结果 ───────────────────────────────────────────
@@ -600,147 +1152,75 @@ window.__ModuleLoader__.load({
               h('div', { style: { marginTop: 4 } }, explainError(last.apiKey))))
           : null,
 
-        // ── 账号 ───────────────────────────────────────────────
+        // ── 账号池状态 ─────────────────────────────────────────
         h('div', { style: S.section },
           h('div', { style: S.sectionHead },
-            h('span', { style: S.sectionTitle }, '① 站点账号'),
-            accountSet ? h(Badge, { tone: 'ok' }, '已保存') : h(Badge, null, '未配置'),
+            h('span', { style: S.sectionTitle }, '账号池'),
+            accounts.length === 0
+              ? h(Badge, null, '空')
+              : h(Badge, { tone: 'ok' }, `${accounts.length} 个账号`),
             h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8 } },
               h(ActionButton, {
                 tone: 'primary',
-                onClick: onCheckIn,
-                busy: busy === 'checkIn',
-                disabled: !accountSet || busy !== '',
-                title: !accountSet ? '先保存下面的站点账号' : undefined,
-              }, '立即签到'),
-              accountSet
-                ? h(ActionButton, {
-                  onClick: onToggleCheckIn,
-                  busy: busy === 'toggleCheckIn',
-                  disabled: busy !== '',
-                }, state.schedule?.enabled !== false ? '暂停自动签到' : '恢复自动签到')
-                : null)),
+                onClick: onCheckInAll,
+                busy: busy === 'checkInAll',
+                disabled: accounts.length === 0 || busy !== '',
+                title: accounts.length === 0 ? '先到设置里添加一个账号' : '只签到勾选了「自动签到（仅此账号）」的账号',
+              }, '全部签到'),
+              h(ActionButton, {
+                onClick: onRefreshAll,
+                busy: busy === 'balanceAll',
+                disabled: accounts.length === 0 || busy !== '',
+              }, '全部刷新余额'))),
           h('p', { style: S.sectionHint },
-            '用于每天自动登录领额度，也用于自动获取模型 Key。站点没有单独的签到按钮：每日额度由「登录」这个动作本身发放，所以插件做的事就是每天用你的账号密码登录一次。密码只保存在 DSH 的凭据库里，不会写进配置文件。'),
-          h('div', { style: S.row },
-            h('label', { style: S.label }, '用户名',
-              h('input', {
-                style: S.input,
-                value: username,
-                autoComplete: 'username',
-                placeholder: accountSet ? state.account.username : 'AgentRouter 用户名或邮箱',
-                onChange: (event) => setUsername(event.target.value),
-              })),
-            h('label', { style: S.label }, accountSet ? '新密码（留空则不修改）' : '密码',
-              h('input', {
-                style: S.input,
-                type: 'password',
-                value: password,
-                autoComplete: 'current-password',
-                placeholder: accountSet ? '留空则不改密码' : '站点登录密码',
-                onChange: (event) => setPassword(event.target.value),
-              }))),
-          h('div', { style: S.row },
-            h(ActionButton, {
-              onClick: onSaveAccount,
-              busy: busy === 'account',
-              // 首次配置必须给密码，否则点了才由后端报错，绕一圈。
-              disabled: username.trim() === '' || (!accountSet && password === '') || busy !== '',
-              title: !accountSet && password === '' ? '首次配置需要同时填写密码' : undefined,
-            }, '保存站点账号'),
-            accountSet
-              ? (confirmClear === 'account'
-                ? h('span', { style: { ...S.row, gap: 12 } },
-                  h(ActionButton, { tone: 'danger', onClick: onClearAccount, busy: busy === 'clearAccount' },
-                    '确认删除（明日停止自动签到）'),
-                  h(ActionButton, { onClick: () => setConfirmClear('') }, '取消'))
-                : h(ActionButton, { onClick: () => setConfirmClear('account') }, '删除账号'))
-              : null),
+            '这里显示每个账号的签到与余额状态。账号的添加、编辑、删除、当前账号和「自动签到（仅此账号）」都在「设置 → AgentRouter」里管理。'),
+          h('p', { style: { ...S.sectionHint, margin: 0 } },
+            `面板打开时，余额每 ${balanceMinutes} 分钟自动刷新一次${balanceRefreshing ? '（正在刷新…）' : ''}；离开面板就停。刷新节奏和开关也在「设置 → AgentRouter」里改。`),
+          accounts.length === 0
+            ? h(Notice, null, '账号池是空的。到「设置 → AgentRouter」添加账号后，插件才能自动签到、取模型 Key。')
+            : h('div', { style: S.pool }, accounts.map(account => h('div', { key: account.id, style: S.accountCard },
+              h('div', { style: S.accountHead },
+                h('span', { style: S.accountName }, account.username),
+                account.active ? h(Badge, { tone: 'ok' }, '当前账号') : null,
+                account.enabled === false ? h(Badge, null, '不自动签到') : null,
+                h('span', { style: S.accountBalance }, formatBalance(account.balance))),
+              h('div', { style: S.accountMeta },
+                account.checkedInToday
+                  ? h(Badge, { tone: 'ok' }, '今日已签到')
+                  : h(Badge, account.lastResult?.ok === false ? 'warn' : null, '今日未签到'),
+                h('span', null, describeResult(account.lastResult)),
+                account.balance?.at ? h('span', null, `余额更新于 ${relativeTime(account.balance.at)}`) : null),
+              h('div', { style: S.row },
+                h(ActionButton, {
+                  onClick: () => onCheckInAccount(account),
+                  busy: busy === `checkIn:${account.id}`,
+                  disabled: busy !== '',
+                }, '立即签到'),
+                h(ActionButton, {
+                  onClick: () => onRefreshAccount(account),
+                  busy: busy === `balance:${account.id}`,
+                  disabled: busy !== '',
+                }, '刷新余额'))))),
           state.schedule?.enabled === false
             ? h(Notice, null,
               h('div', null,
-                '自动签到已暂停。插件不会每天自动登录，但上面的「立即签到」仍然可用。'))
-            : null,
-          h(Notice, null,
-            h('div', null,
-              h('strong', null, '注意：'),
-              '如果你当初是用 GitHub 授权注册的 AgentRouter、从没设过站点密码，需要先到站点「个人设置 → 修改密码」设置一个密码，插件才能登录。')),
-
-          // 密码留空时提示不会误改
-          accountSet && password === ''
-            ? h('p', { style: { ...S.sectionHint, margin: 0 } }, '密码框留空时点「保存账号」只会更新用户名。')
+                '自动签到已暂停（在「设置 → AgentRouter」里可以恢复）。插件不会每天自动登录，但这里的「立即签到」仍然可用。'))
             : null),
 
-        // ── API Key ────────────────────────────────────────────
+        // ── 模型 Key 状态 ─────────────────────────────────────
         h('div', { style: S.section },
           h('div', { style: S.sectionHead },
-            h('span', { style: S.sectionTitle }, '② 模型 Key'),
+            h('span', { style: S.sectionTitle }, '模型 Key'),
             keySet
               ? h(Badge, { tone: 'ok' },
                 `${state.apiKey.source === 'auto' ? '自动获取' : '手动填写'} ${state.apiKey.preview}`)
-              : h(Badge, null, '未配置'),
-            h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8 } },
-              h(ActionButton, {
-                tone: 'primary',
-                onClick: onAcquireKey,
-                busy: busy === 'acquireKey',
-                disabled: state.apiKeyAuto?.available !== true || busy !== '',
-                title: state.apiKeyAuto?.reason ?? undefined,
-              }, keySet && state.apiKey.source === 'auto' ? '重新自动获取' : '自动获取模型 Key'),
-              h(ActionButton, {
-                onClick: onTestKey,
-                busy: busy === 'test',
-                disabled: (!keySet && apiKey.trim() === '') || busy !== '',
-                title: !keySet && apiKey.trim() === '' ? '先粘贴一个 API Key' : undefined,
-              }, keySet ? '验证连通性' : '验证并保存'))),
-          h('p', { style: S.sectionHint },
-            '不用手贴：点「自动获取模型 Key」，插件用上面的账号登录站点，在「令牌」页复用或创建名为 ',
-            h('code', { style: S.mono }, state.autoTokenName ?? 'dsh-connect-agentrouter'),
-            ' 的令牌，把它的 key 存进 DSH 的凭据库（面板只显示掩码）。',
-            h('br'),
-            '手动粘贴仍然可用，作为兜底（例如站点只允许 GitHub 登录、或自动获取被站点拒绝时）。'),
-          keySet && state.apiKey.source === 'auto'
-            ? h('p', { style: { ...S.sectionHint, margin: 0 } },
-              `当前 Key 来自站点令牌${state.apiKey.tokenName !== null ? `「${state.apiKey.tokenName}」` : ''}`,
-              state.apiKey.at !== null ? `（写入于 ${relativeTime(state.apiKey.at)}）` : '',
-              '；每次登录成功后插件会确认它是否仍然可用，失效才重新获取。')
-            : null,
-          // 上次登录时自动同步 Key 失败：就在这里提示，别让用户以为 Key 已经好了。
-          state.keySync !== null && state.keySync !== undefined && state.keySync.ok === false
-            ? h(Notice, { tone: 'error' },
-              h('div', null,
-                h('div', null, `自动获取模型 Key 失败：${state.keySync.message || '未知原因'}`),
-                h('div', { style: { marginTop: 4 } }, explainError(state.keySync))))
-            : null,
-          h('div', { style: S.row },
-            h('label', { style: { ...S.label, flex: '1 1 320px' } },
-              keySet ? '手动粘贴的 Key（留空则不修改）' : '手动粘贴 Key',
-              h('input', {
-                style: S.input,
-                type: 'password',
-                value: apiKey,
-                spellCheck: false,
-                autoComplete: 'off',
-                placeholder: keySet ? state.apiKey.preview : 'sk-...',
-                onChange: (event) => setApiKey(event.target.value),
-              }))),
-          h('div', { style: S.row },
-            h(ActionButton, {
-              onClick: onSaveKey,
-              busy: busy === 'apiKey',
-              disabled: apiKey.trim() === '' || busy !== '',
-              title: apiKey.trim() === '' ? '先粘贴一个 API Key' : undefined,
-            }, '保存这个 Key'),
+              : h(Badge, null, '未配置')),
+          h('p', { style: { ...S.sectionHint, margin: 0 } },
             keySet
-              ? (confirmClear === 'key'
-                ? h('span', { style: { ...S.row, gap: 12 } },
-                  h(ActionButton, { tone: 'danger', onClick: onClearKey, busy: busy === 'clearKey' },
-                    '确认删除（模型将不可用）'),
-                  h(ActionButton, { onClick: () => setConfirmClear('') }, '取消'))
-                : h(ActionButton, { onClick: () => setConfirmClear('key') }, '删除 Key'))
-              : null)),
+              ? '模型 Key 已配置。到「设置 → AgentRouter」里点这个账号的「编辑」，在弹窗里验证、更换或删除它。'
+              : '还没有模型 Key。到「设置 → AgentRouter」里打开账号的添加/编辑弹窗，自动获取一个或手动粘贴。')),
 
-        // ── 供应商 ─────────────────────────────────────────────
+        // ── 模型供应商状态 ────────────────────────────────────
         h('div', { style: S.section },
           h('div', { style: S.sectionHead },
             h('span', { style: S.sectionTitle }, '模型供应商'),
@@ -748,102 +1228,118 @@ window.__ModuleLoader__.load({
               ? h(Badge, { tone: 'ok' }, `已注册为 ${state.provider.id}`)
               : state.provider.enabled
                 ? h(Badge, { tone: 'warn' }, '注册失败')
-                : h(Badge, null, '已关闭'),
-            h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8 } },
-              h(ActionButton, {
-                onClick: onToggleProvider,
-                busy: busy === 'toggle',
-                disabled: busy !== '',
-              }, providerOk
-                ? '停用供应商'
-                : state.provider.enabled ? '重新注册' : '启用供应商'),
-              h(ActionButton, {
-                onClick: onRefreshModels,
-                busy: busy === 'models',
-                disabled: busy !== '',
-              }, '同步模型列表'))),
-          h('p', { style: S.sectionHint },
+                : h(Badge, null, '已关闭')),
+          h('p', { style: { ...S.sectionHint, margin: 0 } },
             providerOk
-              ? `已把 AgentRouter 接进 DSH 的模型选择，共 ${state.models.length} 个模型${state.modelsAt !== null ? `（同步于 ${relativeTime(state.modelsAt)}）` : ''}。`
+              ? `已把 AgentRouter 接进 DSH 的模型选择，共 ${state.models.length} 个模型${state.modelsAt !== null ? `（同步于 ${relativeTime(state.modelsAt)}）` : ''}。模型列表、同步与高级信息在「设置 → AgentRouter」里。`
               : state.provider.enabled
-                ? '供应商没能注册成功，模型选择器里不会出现 AgentRouter。点「重新注册」再试一次。'
-                : '供应商已关闭，插件只做每日签到。点「启用供应商」可以把模型接回来。'),
+                ? '供应商没能注册成功，模型选择器里不会出现 AgentRouter。到「设置 → AgentRouter」里把供应商关掉再打开可以重试注册，也可以看 DSH 日志里以 [agentrouter] 开头的行。'
+                : '供应商已关闭，插件只做每日签到。到「设置 → AgentRouter」里可以把它重新打开。'),
           state.provider.enabled && !providerOk && state.provider.failure
             ? h(Notice, { tone: 'error' },
               h('div', null,
                 h('div', null, `注册失败原因：${state.provider.failure}`),
                 h('div', { style: { marginTop: 4 } },
                   '若一直失败，请查看 DSH 日志里以 [agentrouter] 开头的行。')))
-            : null,
-          h('div', { style: S.row },
-            h(ActionButton, { onClick: () => setShowAdvanced(v => !v) },
-              showAdvanced ? '收起高级信息' : '高级信息')),
-          showAdvanced
-            ? h('table', { style: S.table },
-              h('tbody', null,
-                h('tr', null,
-                  h('td', { style: S.th }, '供应商 ID'),
-                  h('td', { style: S.td }, h('code', { style: S.mono }, state.provider.id))),
-                h('tr', null,
-                  h('td', { style: S.th }, '请求地址'),
-                  h('td', { style: S.td },
-                    state.provider.baseURL !== null
-                      ? h('code', { style: S.mono }, state.provider.baseURL)
-                      : h('span', { style: S.heroSub }, '转发端点未启动（供应商未注册）'))),
-                h('tr', null,
-                  h('td', { style: S.th }, '凭据库里的名字'),
-                  h('td', { style: S.td },
-                    keySet
-                      ? h('code', { style: S.mono }, state.provider.apiKeyRef)
-                      : h('span', { style: S.heroSub }, '尚未配置 Key'))),
-                h('tr', null,
-                  h('td', { style: S.th }, '转发 User-Agent'),
-                  h('td', { style: S.td }, h('code', { style: S.mono }, state.provider.userAgent))),
-                h('tr', null,
-                  h('td', { style: S.th }, '失败自动重试'),
-                  h('td', { style: S.td },
-                    `最多 ${state.provider.retry.retries} 次（共 ${state.provider.retry.attempts} 次尝试）；`,
-                    `间隔从 ${state.provider.retry.baseMs}ms 起翻倍，上限 ${state.provider.retry.maxDelayMs}ms`)),
-                h('tr', null,
-                  h('td', { style: S.th }, '转发统计'),
-                  h('td', { style: S.td },
-                    state.provider.stats === null
-                      ? '转发端点未启动'
-                      : `请求 ${state.provider.stats.requests} 次 · 触发重试 ${state.provider.stats.retries} 次 · 重试后仍失败 ${state.provider.stats.exhausted} 次`))))
-            : null,
-          h(Notice, null,
-            h('div', null,
-              h('div', null,
-                h('strong', null, '为什么要经过本机转发：'),
-                'AgentRouter 会检查请求的 User-Agent，只放行 claude-cli、codex_cli_rs、cline 等客户端，其它一律返回 ',
-                h('code', { style: S.mono }, 'unauthorized client detected'),
-                '（与 API Key 对不对无关）。DSH 会强制把自己的 UA 写进每个请求且无法改掉，所以插件在 ',
-                h('code', { style: S.mono }, '127.0.0.1'),
-                ' 上起了一个只供本机使用的转发端点，由它换成站点放行的 UA 再发出去。'),
-              h('div', { style: { marginTop: 6 } },
-                '转发端点只监听回环地址，路径里带随机串，其它本机进程无法借用。若站点以后收紧这份客户端白名单，可以在插件配置里换 ',
-                h('code', { style: S.mono }, 'proxyUserAgent'),
-                ' 为其它被放行的客户端标识。'))),
-          h('div', { style: S.row },
-            state.models.length === 0
-              ? h('span', { style: S.sectionHint }, '还没有模型数据，点上面的「同步模型列表」。')
-              : h(ActionButton, { onClick: () => setShowModels(v => !v) },
-                showModels ? '收起模型列表' : `查看模型列表（${state.models.length}）`)),
-          showModels
-            ? (state.models.length === 0
-              ? h('p', { style: S.sectionHint }, '还没有模型数据，点上面的「同步模型列表」。')
-              : h('table', { style: S.table },
-                h('thead', null,
-                  h('tr', null,
-                    h('th', { style: S.th }, '模型'),
-                    h('th', { style: S.th }, '输入倍率'),
-                    h('th', { style: S.th }, '输出倍率'))),
-                h('tbody', null,
-                  state.models.map(model => h('tr', { key: model.id },
-                    h('td', { style: S.td }, h('code', { style: S.mono }, model.id)),
-                    h('td', { style: S.td }, String(model.ratio)),
-                    h('td', { style: S.td }, String(model.completionRatio)))))))
             : null),
+
+        // ── 模型状态 ───────────────────────────────────────────
+        h('div', { style: S.section },
+          h('div', { style: S.sectionHead },
+            h('span', { style: S.sectionTitle }, '模型状态'),
+            statusOverall !== null
+              ? h(Badge, { tone: statusOverall.tone }, statusOverall.label)
+              : h(Badge, null, modelStatus === null ? '未获取' : '无汇总'),
+            h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8 } },
+              h(ActionButton, {
+                onClick: onRefreshModelStatus,
+                busy: busy === 'modelStatus',
+                disabled: busy !== '' || !accountSet,
+                title: accountSet ? undefined : '先到「设置 → AgentRouter」保存站点账号密码',
+              }, modelStatus === null ? '获取模型状态' : '刷新状态'))),
+          h('p', { style: S.sectionHint },
+            '数据来自站点「模型状态」页（近 ',
+            modelStatus?.windowHours ?? 24,
+            ' 小时）。每格是一次心跳：绿=可用，黄=异常，红=不可用，灰=无调用；鼠标停在格子上能看到具体时间。'),
+          modelStatus === null
+            ? h('p', { style: S.sectionHint },
+              accountSet
+                ? '还没读取过。点「获取模型状态」，插件会用账号登录站点读一次（登录即签到，不会重复发放额度）。'
+                : '到「设置 → AgentRouter」保存账号密码后即可读取站点模型状态。')
+            : (modelStatus.banner !== null && modelStatus.banner !== undefined && modelStatus.banner.text !== ''
+              ? h(Notice, {
+                tone: modelStatus.banner.level === 'warn'
+                  ? 'warn'
+                  : modelStatus.banner.level === 'bad' ? 'error' : undefined,
+              }, modelStatus.banner.text)
+              : null),
+          statusError !== ''
+            ? h(Notice, { tone: 'error' },
+              h('div', null,
+                h('div', null, `读取模型状态失败：${statusError}`),
+                h('div', { style: { marginTop: 4 } },
+                  '模型状态需要站点登录态。确认「设置 → AgentRouter」里保存的账号密码有效、站点能正常打开；若站点改版或临时故障，过一会儿再试。')))
+            : null,
+          modelStatus === null
+            ? null
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+              statusTiles !== null
+                ? h('div', { style: S.tileRow },
+                  h('div', { style: S.tile },
+                    h('span', { style: S.tileValue }, formatPercent(statusTiles.successRate24h)),
+                    h('span', { style: S.tileLabel }, '近 24 小时可用率')),
+                  h('div', { style: S.tile },
+                    h('span', { style: S.tileValue },
+                      modelsUp !== null && modelsTotal !== null ? `${modelsUp} / ${modelsTotal}` : '—'),
+                    h('span', { style: S.tileLabel }, '可用模型')))
+                : null,
+              // 为什么不用表格：心跳条要 70 多格，六列表格在面板宽度下必然横向滚动，
+              // 而心跳正是最该一眼看到的列。改成每个模型一块：上面一行是名字/状态/指标，
+              // 下面一行是撑满宽度的整条心跳——不用滚就能看全。
+              statusModels.length === 0
+                ? h('p', { style: S.sectionHint }, '站点这次没有返回任何模型状态。')
+                : h('div', { style: { display: 'flex', flexDirection: 'column' } },
+                  statusModels.map(model => {
+                    const latest = latestHeartbeatOf(model, modelStatus.bucketSeconds ?? 1200)
+                    return h('div', { key: model.name, style: S.statusRow },
+                      h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 } },
+                        h('code', { style: S.mono }, model.name),
+                        h(Badge, { tone: MODEL_STATUS_TONES[model.status] },
+                          MODEL_STATUS_LABELS[model.status] ?? '未知'),
+                        latest !== null && latest.tier !== 'none'
+                          ? h('span', {
+                            style: { ...S.heroSub, fontSize: 11 },
+                            title: latest.at !== null
+                              ? `最近一次非灰心跳：${formatTime(new Date(latest.at).toISOString(), state.timeZone)}`
+                              : undefined,
+                          }, `最近有效心跳：${TIER_LABELS[latest.tier] ?? latest.tier}`)
+                          : null,
+                        Array.isArray(model.apis) && model.apis.length > 0
+                          ? h('span', { style: { ...S.heroSub, fontSize: 11, marginLeft: 'auto' } }, model.apis.join(' · '))
+                          : null),
+                      h('div', { style: { ...S.summary, fontSize: 12, fontVariantNumeric: 'tabular-nums' } },
+                        h('span', null, `可用率 ${formatPercent(model.successRate24h)}`),
+                        h('span', null, `首字延迟 P90 ${formatLatency(model.ttftP90Ms24h)}`),
+                        h('span', null, `平均延迟 ${formatLatency(model.avgLatencyMs)}`)),
+                      heartbeatBar(model, modelStatus.bucketSeconds ?? 1200, state.timeZone))
+                  })),
+              h('div', { style: { ...S.summary, fontSize: 11, gap: 12 } },
+                Object.keys(TIER_LABELS).map(tier => h('span', {
+                  key: tier,
+                  style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
+                },
+                h('span', { style: { ...S.heartbeatCell(tier), width: 8, height: 10 } }),
+                TIER_LABELS[tier]))),
+              h('div', { style: { ...S.summary, fontSize: 11 } },
+                `数据更新于 ${modelStatus.generatedAt !== null ? formatTime(modelStatus.generatedAt, state.timeZone) : '—'}`,
+                ` · 窗口 ${modelStatus.windowHours ?? 24}h`,
+                // 每格时长原来写在表格列头里，改成卡片式后挪到这里，避免读者不知道一格的粒度。
+                ` · 每格 ${Math.max(1, Math.round((modelStatus.bucketSeconds ?? 1200) / 60))} 分钟`,
+                typeof modelStatus.at === 'string' ? ` · 读取于 ${relativeTime(modelStatus.at)}` : '',
+                ` · 每 ${state.modelStatusRefresh?.intervalMinutes ?? 5} 分钟自动刷新`,
+                state.modelStatusRefresh?.nextAt
+                  ? ` · 下次 ${formatTime(state.modelStatusRefresh.nextAt, state.timeZone)}`
+                  : ''))),
 
         // ── 历史 ───────────────────────────────────────────────
         h('div', { style: S.section },
@@ -879,6 +1375,826 @@ window.__ModuleLoader__.load({
           h('span', null, `站点 ${state.site.baseUrl}`),
           state.site.version !== '' ? h('span', null, `· 版本 ${state.site.version}`) : null,
           h('span', null, `· 余额按 ${state.site.quotaPerUnit} quota = 1 美元换算`)))
+    }
+
+    // ── 设置页 ─────────────────────────────────────────────────
+    /**
+     * DSH「设置」里的独立一页（settings.section slot）。
+     * 这里是 AgentRouter 所有配置的唯一入口：账号池管理、模型 Key、
+     * 模型供应商、刷新节奏和开关。插件页只留状态与日常动作。
+     */
+    function SettingsPage() {
+      const [state, setState] = useState(null)
+      const [loadError, setLoadError] = useState('')
+      const [actionError, setActionError] = useState('')
+      const [notice, setNotice] = useState('')
+      const [busy, setBusy] = useState('')
+      // 添加/编辑账号都走弹窗：{ mode: 'add' | 'edit', id: string }，null 表示关闭。
+      const [accountModal, setAccountModal] = useState(null)
+      const [modalUsername, setModalUsername] = useState('')
+      const [modalPassword, setModalPassword] = useState('')
+      const [confirmDelete, setConfirmDelete] = useState('')
+      // 账号弹窗里的模型 Key 草稿。Key 的输入、获取、验证与删除都只在弹窗内。
+      const [modalKeyDraft, setModalKeyDraft] = useState('')
+      const [confirmClearKey, setConfirmClearKey] = useState('')
+      const [showModels, setShowModels] = useState(false)
+      const [showAdvanced, setShowAdvanced] = useState(false)
+      const [minutes, setMinutes] = useState('3')
+      const [hours, setHours] = useState('5')
+      const [userAgent, setUserAgent] = useState('')
+      const [customUserAgent, setCustomUserAgent] = useState('')
+      const [reasoningEffort, setReasoningEffort] = useState('')
+      const [dirty, setDirty] = useState(false)
+      const hydrated = useRef(false)
+      const mounted = useRef(true)
+
+      useEffect(() => () => { mounted.current = false }, [])
+
+      const refresh = useCallback(async () => {
+        try {
+          const next = await rpc('state')
+          if (!mounted.current) return
+          setState(next)
+          setLoadError('')
+          if (!hydrated.current) {
+            hydrated.current = true
+            setMinutes(String(next?.settings?.balanceRefreshMinutes ?? 3))
+            setHours(String(next?.settings?.modelRefreshHours ?? 5))
+            setUserAgent(String(next?.settings?.userAgent ?? next?.provider?.userAgentPreset ?? 'claude-code'))
+            setCustomUserAgent(String(next?.settings?.customUserAgent ?? next?.provider?.customUserAgent ?? ''))
+            setReasoningEffort(String(next?.settings?.reasoningEffort ?? ''))
+          }
+        } catch (error) {
+          if (!mounted.current) return
+          setLoadError(error instanceof Error ? error.message : String(error))
+        }
+      }, [])
+
+      useEffect(() => { refresh() }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+      // 弹窗打开时按 Esc 关闭；只在弹窗期间挂监听，避免整个设置页常驻。
+      useEffect(() => {
+        if (accountModal === null) return undefined
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') {
+            setAccountModal(null)
+            setModalPassword('')
+            setModalKeyDraft('')
+            setConfirmClearKey('')
+          }
+        }
+        document.addEventListener('keydown', onKeyDown)
+        return () => document.removeEventListener('keydown', onKeyDown)
+      }, [accountModal])
+
+      const run = useCallback(async (key, fn, successText) => {
+        setBusy(key)
+        setNotice('')
+        setActionError('')
+        try {
+          const result = await fn()
+          if (mounted.current) {
+            setNotice(typeof successText === 'function' ? successText(result) : (successText ?? ''))
+          }
+          await refresh()
+          return result
+        } catch (error) {
+          if (mounted.current) setActionError(error instanceof Error ? error.message : String(error))
+          return undefined
+        } finally {
+          if (mounted.current) setBusy('')
+        }
+      }, [refresh])
+
+      /** 把一条签到结果打成一句人话，账号卡片的「最近结果」用。 */
+      const describeResult = (result) => {
+        if (result === null || result === undefined) return '还没有签到记录'
+        const when = typeof result.at === 'string' ? relativeTime(result.at) : ''
+        if (result.ok !== true) {
+          return `${when} 失败：${result.message || explainError(result) || '未知原因'}`.trim()
+        }
+        return `${when} ${result.message || '签到成功'}`.trim()
+      }
+
+      const closeAccountModal = () => {
+        setAccountModal(null)
+        setModalPassword('')
+        setModalKeyDraft('')
+        setConfirmClearKey('')
+      }
+
+      const openAddAccount = () => {
+        setNotice('')
+        setActionError('')
+        setModalUsername('')
+        setModalPassword('')
+        setModalKeyDraft('')
+        setConfirmClearKey('')
+        setAccountModal({ mode: 'add', id: '' })
+      }
+
+      const openEditAccount = (account) => {
+        setNotice('')
+        setActionError('')
+        setModalUsername(account.username)
+        setModalPassword('')
+        setModalKeyDraft('')
+        setConfirmClearKey('')
+        setAccountModal({ mode: 'edit', id: account.id })
+      }
+
+      const onAddAccount = async () => {
+        const result = await run('addAccount', async () => {
+          const added = await rpc('addAccount', { username: modalUsername.trim(), password: modalPassword })
+          // 新建后留在同一个弹窗里切到编辑态，用户可以立刻获取或验证这个账号的 Key。
+          if (typeof added?.id === 'string' && added.id !== '') {
+            setAccountModal({ mode: 'edit', id: added.id, justAdded: true })
+            setModalUsername(typeof added.username === 'string' ? added.username : modalUsername.trim())
+            setModalPassword('')
+          }
+          return added
+        }, (result) => `账号「${result?.username ?? ''}」已加入账号池`)
+        if (result !== undefined) {
+          // 兼容只返回成功、没有 id 的实现：拿不到 id 就没法继续配置 Key，按旧行为关闭。
+          if (typeof result?.id !== 'string' || result.id === '') setAccountModal(null)
+          setModalPassword('')
+        }
+      }
+
+      /**
+       * 弹窗内获取/验证 Key 之前先确保账号已经落库。
+       * 新建弹窗里第一次操作 Key 时自动保存账号并原地切到编辑态，避免 Key 没有账号可归属。
+       */
+      const ensureSavedAccountId = async () => {
+        if (accountModal === null) throw new Error('账号弹窗已关闭，请重新打开')
+        if (accountModal.mode === 'edit') return accountModal.id
+        const added = await rpc('addAccount', { username: modalUsername.trim(), password: modalPassword })
+        const id = typeof added?.id === 'string' ? added.id : ''
+        if (id === '') throw new Error('账号已添加，但没有拿到账号 id，请刷新后重试')
+        setAccountModal({ mode: 'edit', id, justAdded: true })
+        setModalUsername(typeof added.username === 'string' ? added.username : modalUsername.trim())
+        setModalPassword('')
+        // run 只在成功后 refresh；第一次保存账号后接着操作的 Key 失败时，也要让列表跟上。
+        await refresh()
+        return id
+      }
+
+      const onSaveAccount = async () => {
+        if (accountModal === null) return
+        const id = accountModal.id
+        const result = await run(`edit:${id}`, async () => {
+          return rpc('saveAccount', { id, username: modalUsername.trim(), password: modalPassword })
+        }, '账号资料已更新')
+        if (result !== undefined) {
+          setAccountModal(null)
+          setModalPassword('')
+          setModalKeyDraft('')
+          setConfirmClearKey('')
+        }
+      }
+
+      const onSetActive = (id) => run(`active:${id}`, () => rpc('setActiveAccount', { id }), '已切换当前账号')
+
+      const onToggleAccount = (account) => run(`enable:${account.id}`, () => rpc('setAccountEnabled', {
+        id: account.id,
+        enabled: account.enabled === false,
+      }), (result) => result?.enabled === false
+        ? `已暂停「${account.username}」的自动签到`
+        : `已恢复「${account.username}」的自动签到`)
+
+      const onDeleteAccount = (id) => run(`delete:${id}`, async () => {
+        await rpc('clearAccount', { id })
+        setConfirmDelete('')
+        setConfirmClearKey('')
+        if (accountModal?.id === id) {
+          setAccountModal(null)
+          setModalKeyDraft('')
+        }
+      }, '账号已从账号池删除')
+
+      // 自动取 Key：用已保存的账号登录站点 → 复用/创建专用令牌 → 存进凭据库。
+      // 成功也不回显 key，只显示掩码。
+      const onAcquireKey = () => run('acquireKey', async () => {
+        const accountId = await ensureSavedAccountId()
+        const result = await rpc('acquireApiKey', { accountId })
+        setModalKeyDraft('')
+        setConfirmClearKey('')
+        return result
+      }, (result) => result?.message || '已自动获取模型 Key')
+
+      const onSaveKey = () => {
+        const draft = modalKeyDraft.trim()
+        return run('apiKey', async () => {
+          const accountId = await ensureSavedAccountId()
+          await rpc('saveApiKey', { accountId, apiKey: draft })
+          setModalKeyDraft('')
+          setConfirmClearKey('')
+        }, 'API Key 已保存到该账号')
+      }
+
+      const onClearKey = () => run('clearKey', async () => {
+        const accountId = await ensureSavedAccountId()
+        await rpc('clearApiKey', { accountId })
+        setConfirmClearKey('')
+      }, '已删除该账号的模型 Key')
+
+      // 验证通过就顺手存下来：否则用户看到「可用」会以为配好了，实际没落库，
+      // 模型调用全是 401，而「保存 Key」还要再点一次。
+      const onTestKey = () => {
+        const candidate = modalKeyDraft.trim()
+        return run('testApiKey', async () => {
+          const accountId = await ensureSavedAccountId()
+          const result = await rpc('testApiKey', {
+            accountId,
+            apiKey: candidate !== '' ? candidate : undefined,
+          })
+          if (result?.ok === true && candidate !== '') {
+            await rpc('saveApiKey', { accountId, apiKey: candidate })
+            setModalKeyDraft('')
+            return { ...result, saved: true }
+          }
+          return result
+        }, (result) => {
+          if (result?.ok !== true) throw new Error(result?.message || 'API Key 验证失败')
+          return result.saved === true
+            ? `${result.message}；已自动保存`
+            : result.message
+        })
+      }
+
+      const onRefreshModels = () => run('models', async () => {
+        const result = await rpc('refreshModels')
+        return result
+      }, (result) => `已从站点同步 ${result?.models?.length ?? 0} 个模型`)
+
+      const onSaveSettings = () => run('settings', async () => {
+        const result = await rpc('saveSettings', {
+          balanceRefreshMinutes: Number(minutes),
+          modelRefreshHours: Number(hours),
+          userAgent,
+          customUserAgent: customUserAgent.trim(),
+          reasoningEffort,
+        })
+        if (mounted.current) {
+          setDirty(false)
+          // 后端会 trim 自定义 UA；保存后用返回值回填，避免输入框里留着没保存的空格。
+          const saved = result?.settings
+          if (saved !== undefined && saved !== null) {
+            if (typeof saved.userAgent === 'string') setUserAgent(saved.userAgent)
+            if (typeof saved.customUserAgent === 'string') setCustomUserAgent(saved.customUserAgent)
+            if (typeof saved.reasoningEffort === 'string') setReasoningEffort(saved.reasoningEffort)
+          }
+        }
+        return result
+      }, (result) => `已保存：余额每 ${result?.settings?.balanceRefreshMinutes ?? minutes} 分钟刷新，模型目录每 ${result?.settings?.modelRefreshHours ?? hours} 小时刷新；UA 与默认思考等级已生效`)
+
+      const onToggleCheckIn = () => run('checkInToggle', () => rpc('setCheckInEnabled', {
+        enabled: state?.schedule?.enabled === false,
+      }), (result) => result?.enabled === true ? '已开启自动签到' : '已暂停自动签到（仍可手动签到）')
+
+      const onToggleProvider = () => run('providerToggle', () => rpc('setEnabled', {
+        enabled: state?.provider?.enabled !== true,
+      }), (result) => result?.enabled === true ? '已启用模型供应商' : '已停用模型供应商（签到不受影响）')
+
+      if (loadError !== '' && state === null) {
+        return h('div', { style: S.root },
+          h(Notice, { tone: 'error' },
+            h('div', null,
+              h('div', null, '读取插件状态失败：', loadError),
+              h('div', { style: { marginTop: 8 } },
+                h(ActionButton, { onClick: refresh }, '重试')))))
+      }
+      if (state === null) {
+        return h('div', { style: S.root }, h('div', { style: S.heroSub }, '正在读取状态…'))
+      }
+
+      const accountSet = state.account !== null
+      const keySet = state.apiKey !== null
+      const providerOk = state.provider?.registered === true
+      const accounts = Array.isArray(state.accounts) ? state.accounts : []
+      const userAgentPresets = Array.isArray(state.userAgentPresets) ? state.userAgentPresets : []
+      const reasoningLevels = Array.isArray(state.reasoningEffortLevels) && state.reasoningEffortLevels.length > 0
+        ? state.reasoningEffortLevels
+        : REASONING_EFFORT_FALLBACK_LEVELS
+      const needsFirstRun = !accountSet || !keySet
+      const checkInEnabled = state.schedule?.enabled !== false
+      const providerEnabled = state.provider?.enabled === true
+      const activeAccount = accounts.find(account => account.active === true)
+      const modalAccount = accountModal === null
+        ? undefined
+        : accounts.find(account => account.id === accountModal.id)
+      const modalKeySaved = modalAccount !== undefined
+        && modalAccount.apiKey !== null && modalAccount.apiKey !== undefined
+      const modalKeyNeedsCredentials = accountModal !== null && accountModal.mode === 'add'
+        && (modalUsername.trim() === '' || modalPassword === '')
+
+      return h('div', { style: S.root },
+        h('div', { style: S.hero },
+          h('div', null,
+            h('div', { style: S.heroTitle }, 'AgentRouter 设置'),
+            h('div', { style: S.heroSub }, '账号池、模型 Key、模型供应商、刷新节奏与开关。'))),
+        notice !== '' ? h(Notice, null, notice) : null,
+        actionError !== '' ? h(Notice, { tone: 'error' }, actionError) : null,
+        loadError !== '' ? h(Notice, { tone: 'error' }, `状态刷新失败：${loadError}`) : null,
+        state.credentialAvailable === false
+          ? h(Notice, { tone: 'error' },
+            h('div', null,
+              h('div', null, '当前 DSH 组合没有凭据服务，插件无法保存账号与 API Key。'),
+              h('div', { style: { marginTop: 4 } },
+                '签到与模型供应商仍会在已配置的情况下工作，但在这个组合里没法完成配置。')))
+          : null,
+
+        // ── 首次配置引导 ───────────────────────────────────────
+        needsFirstRun
+          ? h('div', { style: S.section },
+            h('div', { style: S.sectionTitle }, '三步用起来'),
+            h('ol', { style: { margin: '4px 0 0', paddingLeft: 20, fontSize: 12, lineHeight: 1.8 } },
+              h('li', null,
+                '在下面的账号池里点',
+                h('strong', null, '「添加账号」'),
+                '，在弹窗里填 AgentRouter 用户名和密码并确认添加（用于每天自动登录领额度，也用于自动获取模型 Key；有多个账号就一个一个加）'),
+              h('li', null,
+                '刚添加的弹窗会留在编辑状态，点「自动获取模型 Key」→ ',
+                h('strong', null, '插件登录站点、复用或创建一个专用令牌'),
+                '并把 key 存进凭据库（不想自动获取也可以手动粘一个兜底）'),
+              h('li', null, '回到插件页点「立即签到」确认一次，看到余额就算通了')),
+            h('p', { style: { ...S.sectionHint, margin: '8px 0 0' } },
+              '账号密码只用来登录站点，模型 Key 才是调用模型用的凭据。两者插件都会存进 DSH 的凭据库；每次登录成功后，模型 Key 也会自动确认一遍是否仍然可用。'))
+          : null,
+
+        // ── 账号池 ─────────────────────────────────────────────
+        h('div', { style: S.section },
+          h('div', { style: S.sectionHead },
+            h('span', { style: S.sectionTitle }, '① 账号池'),
+            accounts.length === 0
+              ? h(Badge, null, '空')
+              : h(Badge, { tone: 'ok' }, `${accounts.length} 个账号`),
+            h('div', { style: { marginLeft: 'auto' } },
+              h(ActionButton, {
+                tone: 'primary',
+                onClick: openAddAccount,
+                disabled: busy !== '',
+              }, '添加账号'))),
+          h('p', { style: S.sectionHint },
+            '每个账号一份独立的用户名密码和模型 Key，存在 DSH 的凭据库里。当前账号决定模型调用用谁的 Key、读谁的模型状态。「自动签到（仅此账号）」按账号单独开关：只有勾选的账号才会每天自动登录领额度；未勾选的仍可手动签到。'),
+          accounts.length === 0
+            ? h(Notice, null, '账号池是空的。点「添加账号」后，插件才能自动签到、取模型 Key。')
+            : h('div', { style: S.pool }, accounts.map(account => {
+              const keySaved = account.apiKey !== null && account.apiKey !== undefined
+              return h('div', { key: account.id, style: S.accountCard },
+                h('div', { style: S.accountHead },
+                  h('span', { style: S.accountName }, account.username),
+                  account.active ? h(Badge, { tone: 'ok' }, '当前账号') : null,
+                  account.enabled === false ? h(Badge, null, '不自动签到') : null,
+                  h('span', { style: S.accountBalance }, formatBalance(account.balance))),
+                h('div', { style: S.accountMeta },
+                  account.checkedInToday
+                    ? h(Badge, { tone: 'ok' }, '今日已签到')
+                    : h(Badge, account.lastResult?.ok === false ? 'warn' : null, '今日未签到'),
+                  keySaved
+                    ? h(Badge, { tone: 'ok' }, `模型 Key ${account.apiKey.preview}`)
+                    : h(Badge, { tone: 'warn' }, '模型 Key 未配置'),
+                  account.keySync !== null && account.keySync !== undefined && account.keySync.ok === false
+                    ? h(Badge, { tone: 'warn' }, '模型 Key 获取失败')
+                    : null,
+                  h('span', null, describeResult(account.lastResult)),
+                  account.balance?.at ? h('span', null, `余额更新于 ${relativeTime(account.balance.at)}`) : null),
+                h('div', { style: S.row },
+                  h('label', {
+                    style: S.accountToggle,
+                    title: '勾选后，每天的自动签到只处理这个账号；不勾选就跳过，仍可在插件页手动签到。',
+                  },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: account.enabled !== false,
+                    disabled: busy !== '',
+                    onChange: () => onToggleAccount(account),
+                  }),
+                  '自动签到（仅此账号）'),
+                  !account.active
+                    ? h(ActionButton, {
+                      onClick: () => onSetActive(account.id),
+                      busy: busy === `active:${account.id}`,
+                      disabled: busy !== '',
+                    }, '设为当前')
+                    : null,
+                  h(ActionButton, { onClick: () => openEditAccount(account) }, '编辑'),
+                  confirmDelete === account.id
+                    ? h('span', { style: { ...S.row, gap: 12 } },
+                      h(ActionButton, {
+                        tone: 'danger',
+                        onClick: () => onDeleteAccount(account.id),
+                        busy: busy === `delete:${account.id}`,
+                      }, '确认删除'),
+                      h(ActionButton, { onClick: () => setConfirmDelete('') }, '取消'))
+                    : h(ActionButton, { onClick: () => setConfirmDelete(account.id) }, '删除'))
+              )
+            })),
+          state.schedule?.enabled === false
+            ? h(Notice, null,
+              h('div', null,
+                '自动签到已暂停（在下面的开关里可以恢复）。插件不会每天自动登录，但插件页的「立即签到」仍然可用。'))
+            : null,
+          h(Notice, null,
+            h('div', null,
+              h('strong', null, '注意：'),
+              '如果某个账号当初是用 GitHub 授权注册的 AgentRouter、从没设过站点密码，需要先到站点「个人设置 → 修改密码」设置一个密码，插件才能登录。')),
+          h('p', { style: S.sectionHint },
+            '添加账号不会自动把它设为当前账号；密码只保存在 DSH 的凭据库里。手动填写的模型 Key 不会被登录后的自动同步覆盖。')),
+
+        // ── 供应商 ─────────────────────────────────────────────
+        h('div', { style: S.section },
+          h('div', { style: S.sectionHead },
+            h('span', { style: S.sectionTitle }, '模型供应商'),
+            providerOk
+              ? h(Badge, { tone: 'ok' }, `已注册为 ${state.provider.id}`)
+              : state.provider.enabled
+                ? h(Badge, { tone: 'warn' }, '注册失败')
+                : h(Badge, null, '已关闭'),
+            h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8 } },
+              h(ActionButton, {
+                onClick: onRefreshModels,
+                busy: busy === 'models',
+                disabled: busy !== '',
+              }, '同步模型列表'))),
+          h('p', { style: S.sectionHint },
+            providerOk
+              ? `已把 AgentRouter 接进 DSH 的模型选择，共 ${state.models.length} 个模型${state.modelsAt !== null ? `（同步于 ${relativeTime(state.modelsAt)}）` : ''}。`
+              : state.provider.enabled
+                ? '供应商没能注册成功，模型选择器里不会出现 AgentRouter。到下面「开关」里把供应商关掉再打开可以重试注册，也可以看 DSH 日志里以 [agentrouter] 开头的行。'
+                : '供应商已关闭，插件只做每日签到。到下面「开关」里可以把它重新打开。'),
+          state.provider.enabled && !providerOk && state.provider.failure
+            ? h(Notice, { tone: 'error' },
+              h('div', null,
+                h('div', null, `注册失败原因：${state.provider.failure}`),
+                h('div', { style: { marginTop: 4 } },
+                  '若一直失败，请查看 DSH 日志里以 [agentrouter] 开头的行。')))
+            : null,
+          h('div', { style: S.row },
+            h(ActionButton, { onClick: () => setShowAdvanced(v => !v) },
+              showAdvanced ? '收起高级信息' : '高级信息')),
+          showAdvanced
+            ? h('table', { style: S.table },
+              h('tbody', null,
+                h('tr', null,
+                  h('td', { style: S.th }, '供应商 ID'),
+                  h('td', { style: S.td }, h('code', { style: S.mono }, state.provider.id))),
+                h('tr', null,
+                  h('td', { style: S.th }, '连接方式'),
+                  h('td', { style: S.td },
+                    state.provider.mode === 'direct'
+                      ? '直连站点（不经过本机转发）'
+                      : '本机回环转发（只监听 127.0.0.1）')),
+                h('tr', null,
+                  h('td', { style: S.th }, '请求地址'),
+                  h('td', { style: S.td },
+                    state.provider.baseURL !== null
+                      ? h('code', { style: S.mono }, state.provider.baseURL)
+                      : h('span', { style: S.heroSub }, '转发端点未启动（供应商未注册）'))),
+                h('tr', null,
+                  h('td', { style: S.th }, '凭据库里的名字'),
+                  h('td', { style: S.td },
+                    keySet
+                      ? h('code', { style: S.mono }, state.provider.apiKeyRef)
+                      : h('span', { style: S.heroSub }, '尚未配置 Key'))),
+                h('tr', null,
+                  h('td', { style: S.th }, '请求 User-Agent'),
+                  h('td', { style: S.td },
+                    state.provider.userAgent !== null && state.provider.userAgent !== undefined
+                      ? h('code', { style: S.mono }, state.provider.userAgent)
+                      : h('span', { style: S.heroSub }, '直连：使用 DSH 自身 User-Agent'))),
+                h('tr', null,
+                  h('td', { style: S.th }, '失败自动重试'),
+                  h('td', { style: S.td },
+                    `最多 ${state.provider.retry.retries} 次（共 ${state.provider.retry.attempts} 次尝试）；`,
+                    `间隔从 ${state.provider.retry.baseMs}ms 起翻倍，上限 ${state.provider.retry.maxDelayMs}ms`)),
+                h('tr', null,
+                  h('td', { style: S.th }, '转发统计'),
+                  h('td', { style: S.td },
+                    state.provider.mode === 'direct'
+                      ? '直连模式不经过本机转发'
+                      : state.provider.stats === null
+                        ? '转发端点未启动'
+                      : `请求 ${state.provider.stats.requests} 次 · 触发重试 ${state.provider.stats.retries} 次 · 重试后仍失败 ${state.provider.stats.exhausted} 次`))))
+            : null,
+          h(Notice, null,
+            h('div', null,
+              h('div', null,
+                h('strong', null, '模型请求的 User-Agent：'),
+                'AgentRouter 会检查请求的 User-Agent，只放行 claude-cli、codex_cli_rs、cline 等客户端，其它可能返回 ',
+                h('code', { style: S.mono }, 'unauthorized client detected'),
+                '（与 API Key 对不对无关）。默认在 ',
+                h('code', { style: S.mono }, '127.0.0.1'),
+                ' 上起一个只供本机使用的转发端点，由它把 UA 换成这里选的预设再发出去。也可以选择「DeepSeek Harness」直连站点 /v1、不经过本机转发，此时使用 DSH 自身的 UA。'),
+              h('div', { style: { marginTop: 6 } },
+                '转发端点只监听回环地址，路径里带随机串。站点若收紧客户端白名单，可以在上面的 User-Agent 里换别的预设，或选「自定义」填写站点允许的标识。直连是否放行取决于站点当前策略，保存后请在模型选择器里实际发一条消息验证。'))),
+          h('div', { style: S.row },
+            state.models.length === 0
+              ? h('span', { style: S.sectionHint }, '还没有模型数据，点上面的「同步模型列表」。')
+              : h(ActionButton, { onClick: () => setShowModels(v => !v) },
+                showModels ? '收起模型列表' : `查看模型列表（${state.models.length}）`)),
+          showModels
+            ? (state.models.length === 0
+              ? h('p', { style: S.sectionHint }, '还没有模型数据，点上面的「同步模型列表」。')
+              : h('table', { style: S.table },
+                h('thead', null,
+                  h('tr', null,
+                    h('th', { style: S.th }, '模型'),
+                    h('th', { style: S.th }, '输入倍率'),
+                    h('th', { style: S.th }, '输出倍率'))),
+                h('tbody', null,
+                  state.models.map(model => h('tr', { key: model.id },
+                    h('td', { style: S.td }, h('code', { style: S.mono }, model.id)),
+                    h('td', { style: S.td }, String(model.ratio)),
+                    h('td', { style: S.td }, String(model.completionRatio)))))))
+            : null),
+
+        // 模型请求与刷新节奏
+        h('div', { style: S.section },
+          h('div', { style: S.sectionHead },
+            h('span', { style: S.sectionTitle }, '模型请求与刷新'),
+            dirty ? h(Badge, { tone: 'warn' }, '有未保存的修改') : null,
+            h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8 } },
+              h(ActionButton, {
+                tone: 'primary',
+                onClick: onSaveSettings,
+                busy: busy === 'settings',
+                disabled: busy !== '' || !dirty,
+              }, '保存设置'),
+              h(ActionButton, {
+                onClick: () => {
+                  setMinutes(String(state.settings?.balanceRefreshMinutes ?? 3))
+                  setHours(String(state.settings?.modelRefreshHours ?? 5))
+                  setUserAgent(String(state.settings?.userAgent ?? state.provider?.userAgentPreset ?? 'claude-code'))
+                  setCustomUserAgent(String(state.settings?.customUserAgent ?? state.provider?.customUserAgent ?? ''))
+                  setReasoningEffort(String(state.settings?.reasoningEffort ?? ''))
+                  setDirty(false)
+                },
+                disabled: busy !== '' || !dirty,
+              }, '放弃修改'))),
+          h('div', { style: S.row },
+            h('label', { style: { ...S.label, flex: '1 1 320px' } }, '模型请求的 User-Agent',
+              h('select', {
+                style: S.input,
+                value: userAgent,
+                disabled: busy !== '',
+                onChange: (event) => { setUserAgent(event.target.value); setDirty(true) },
+              },
+              userAgentPresets.map(preset => h('option', { key: preset.id, value: preset.id }, preset.label)),
+              h('option', { value: 'custom' }, '自定义 User-Agent'))),
+            userAgent === 'custom'
+              ? h('label', { style: { ...S.label, flex: '1 1 320px' } }, '自定义 User-Agent（1–256 字，不能换行）',
+                h('input', {
+                  style: S.input,
+                  value: customUserAgent,
+                  maxLength: 256,
+                  spellCheck: false,
+                  placeholder: '填写站点允许的客户端标识',
+                  disabled: busy !== '',
+                  onChange: (event) => { setCustomUserAgent(event.target.value); setDirty(true) },
+                }))
+              : null),
+          userAgent === 'deepseek-harness'
+            ? h(Notice, { tone: 'warn' },
+              h('div', null,
+                h('strong', null, '直连需实测：'),
+                '这种模式不经过本机转发，直接请求站点 /v1，并使用 DSH 自身的 User-Agent。站点当前是否放行取决于它的策略，保存后请在模型选择器里实际发一条消息验证；如果返回 ',
+                h('code', { style: S.mono }, 'unauthorized client detected'),
+                '，请换回其他预设。'))
+            : null,
+          h('p', { style: { ...S.sectionHint, margin: 0 } },
+            '非直连模式由本机回环转发把请求的 User-Agent 改成所选预设。站点若收紧客户端白名单，换一个预设或选「自定义」。'),
+          h('div', { style: S.row },
+            h('label', { style: { ...S.label, flex: '1 1 320px' } }, '默认思考等级（reasoning effort）',
+              h('select', {
+                style: S.input,
+                value: reasoningEffort,
+                disabled: busy !== '',
+                onChange: (event) => { setReasoningEffort(event.target.value); setDirty(true) },
+              },
+              reasoningLevels.map(level => h('option', { key: level === '' ? 'default' : level, value: level },
+                level === ''
+                  ? '不设置默认（由模型选择器决定）'
+                  : (REASONING_EFFORT_LABELS[level] ?? level)))))),
+          h('p', { style: { ...S.sectionHint, margin: 0 } },
+            '默认值会写进模型供应商的模型配置，也可在 DSH 模型选择器里按模型单独切换思考等级；off 表示明确关闭，不会发送 reasoning_effort。'),
+          h('p', { style: S.sectionHint },
+            '余额只在插件面板打开时刷新：进入面板立刻刷一次，之后按下面的间隔重复；离开面板就停，不在页面时不发请求。'),
+          h('div', { style: S.row },
+            h('label', { style: S.label }, '余额刷新间隔（分钟，1–1440）',
+              h('input', {
+                style: S.input,
+                type: 'number',
+                min: 1,
+                max: 1440,
+                step: 1,
+                value: minutes,
+                onChange: (event) => { setMinutes(event.target.value); setDirty(true) },
+              })),
+            h('label', { style: S.label }, '模型目录刷新间隔（小时，1–168）',
+              h('input', {
+                style: S.input,
+                type: 'number',
+                min: 1,
+                max: 168,
+                step: 1,
+                value: hours,
+                onChange: (event) => { setHours(event.target.value); setDirty(true) },
+              }))),
+          h('p', { style: { ...S.sectionHint, margin: 0 } },
+            `模型目录由 Host 的定时器每 ${state.settings?.modelRefreshHours ?? 5} 小时刷新一次，面板关着也会刷；最后一次同步于 ${state.modelsAt !== null ? relativeTime(state.modelsAt) : '从未'}。`)),
+
+        // 开关
+        h('div', { style: S.section },
+          h('div', { style: S.sectionHead },
+            h('span', { style: S.sectionTitle }, '开关'),
+            h(Badge, null, '修改后立即生效')),
+          h('label', { style: S.accountToggle },
+            h('input', {
+              type: 'checkbox',
+              checked: checkInEnabled,
+              disabled: busy !== '',
+              onChange: onToggleCheckIn,
+            }),
+            '每天自动签到：用勾选了「自动签到（仅此账号）」的账号登录领额度'),
+          h('label', { style: S.accountToggle },
+            h('input', {
+              type: 'checkbox',
+              checked: providerEnabled,
+              disabled: busy !== '',
+              onChange: onToggleProvider,
+            }),
+            '启用模型供应商：把 AgentRouter 接进 DSH 的模型选择'),
+          h('p', { style: { ...S.sectionHint, margin: 0 } },
+            '暂停自动签到不影响手动签到；停用模型供应商后插件只做签到，已经拿到的模型 Key 不受影响。')),
+
+        // 只读信息
+        h('div', { style: S.section },
+          h('div', { style: S.sectionTitle }, '当前配置'),
+          h('table', { style: S.table },
+            h('tbody', null,
+              h('tr', null,
+                h('td', { style: S.th }, '站点'),
+                h('td', { style: S.td }, h('code', { style: S.mono }, state.site.baseUrl))),
+              h('tr', null,
+                h('td', { style: S.th }, '当前账号'),
+                h('td', { style: S.td }, activeAccount ? activeAccount.username : '未配置')),
+              h('tr', null,
+                h('td', { style: S.th }, '模型供应商 ID'),
+                h('td', { style: S.td }, h('code', { style: S.mono }, state.provider.id))),
+              h('tr', null,
+                h('td', { style: S.th }, '自动令牌名'),
+                h('td', { style: S.td }, h('code', { style: S.mono }, state.autoTokenName ?? 'dsh-connect-agentrouter'))),
+              h('tr', null,
+                h('td', { style: S.th }, '账号数'),
+                h('td', { style: S.td }, String(Array.isArray(state.accounts) ? state.accounts.length : 0)))))),
+        accountModal !== null
+          ? h('div', {
+            style: S.modalOverlay,
+            onClick: (event) => {
+              if (event.target === event.currentTarget) closeAccountModal()
+            },
+          },
+            h('div', {
+              style: S.modal,
+              role: 'dialog',
+              'aria-modal': 'true',
+              'aria-label': accountModal.mode === 'add' ? '添加账号' : '编辑账号',
+            },
+              h('div', { style: S.modalHead },
+                h('span', { style: S.modalTitle }, accountModal.mode === 'add' ? '添加账号' : '编辑账号'),
+                h('button', {
+                  type: 'button',
+                  style: S.modalClose,
+                  'aria-label': '关闭',
+                  onClick: closeAccountModal,
+                }, '×')),
+              h('p', { style: { ...S.sectionHint, margin: 0 } },
+                accountModal.mode === 'add'
+                  ? '账号密码只保存在 DSH 的凭据库里。新账号不会自动成为当前账号；可以直接在这个弹窗里获取、填写或验证模型 Key，插件会先保存账号。'
+                  : '修改账号资料不会改变它当前的模型 Key。密码留空则保留原密码。'),
+              accountModal.justAdded === true
+                ? h(Notice, null, '账号已保存到账号池。可以继续获取、填写或验证模型 Key，完成后关闭弹窗即可。')
+                : null,
+              h('label', { style: S.label }, '用户名',
+                h('input', {
+                  style: S.input,
+                  value: modalUsername,
+                  autoFocus: true,
+                  autoComplete: 'username',
+                  placeholder: 'AgentRouter 用户名或邮箱',
+                  disabled: busy !== '',
+                  onChange: (event) => setModalUsername(event.target.value),
+                })),
+              h('label', { style: S.label }, accountModal.mode === 'edit' ? '新密码（留空不改）' : '密码',
+                h('input', {
+                  style: S.input,
+                  type: 'password',
+                  value: modalPassword,
+                  autoComplete: 'new-password',
+                  placeholder: accountModal.mode === 'edit' ? '留空则保留原密码' : '站点登录密码',
+                  disabled: busy !== '',
+                  onChange: (event) => setModalPassword(event.target.value),
+                })),
+              // 模型 Key 只在这里配置：账号卡片只显示只读状态，不再放输入和操作按钮。
+              h('div', { style: S.keyBox },
+                h('div', { style: S.keyHead },
+                  h('span', { style: S.keyTitle }, '模型 Key'),
+                  modalKeySaved
+                    ? h(Badge, { tone: 'ok' },
+                      `${modalAccount.apiKey.source === 'auto' ? '自动获取' : '手动填写'} ${modalAccount.apiKey.preview}`)
+                    : h(Badge, null, '未配置'),
+                  modalKeySaved && modalAccount.apiKey.source === 'auto'
+                    ? h('span', { style: { ...S.sectionHint, margin: 0 } },
+                      `站点令牌${modalAccount.apiKey.tokenName ? `「${modalAccount.apiKey.tokenName}」` : ''}`,
+                      modalAccount.apiKey.at ? ` · 写入于 ${relativeTime(modalAccount.apiKey.at)}` : '')
+                    : modalKeySaved && modalAccount.apiKey.at
+                      ? h('span', { style: { ...S.sectionHint, margin: 0 } }, `手动填写 · 更新于 ${relativeTime(modalAccount.apiKey.at)}`)
+                      : null),
+                h('p', { style: { ...S.sectionHint, margin: 0 } },
+                  '每个账号各自保存一个 Key，只有设为当前账号时才会用于模型调用。可自动获取（用这个账号登录站点，在「令牌」页复用或创建名为 ',
+                  h('code', { style: S.mono }, state.autoTokenName ?? 'dsh-connect-agentrouter'),
+                  ' 的令牌），也可以手动粘贴兜底。'),
+                accountModal.mode === 'add'
+                  ? h('p', { style: { ...S.sectionHint, margin: 0 } },
+                    '可以直接获取模型 Key，或粘贴后验证：插件会先保存上面的账号，再继续执行，完成后弹窗保持打开。')
+                  : !modalKeySaved
+                    ? h('p', { style: { ...S.sectionHint, margin: 0 } }, '这个账号还没有模型 Key。')
+                    : null,
+                modalAccount !== undefined && modalAccount.keySync !== null && modalAccount.keySync !== undefined
+                  && modalAccount.keySync.ok === false
+                  ? h(Notice, { tone: 'error' },
+                    h('div', null,
+                      h('div', null, `自动获取模型 Key 失败：${modalAccount.keySync.message || '未知原因'}`),
+                      h('div', { style: { marginTop: 4 } }, explainError(modalAccount.keySync))))
+                  : null,
+                h('div', { style: S.row },
+                  h('label', { style: { ...S.label, flex: '1 1 260px' } },
+                    modalKeySaved ? '更换这个账号的 Key（留空则不改）' : '手动粘贴这个账号的 Key',
+                    h('input', {
+                      style: S.input,
+                      type: 'password',
+                      value: modalKeyDraft,
+                      spellCheck: false,
+                      autoComplete: 'off',
+                      placeholder: modalKeySaved ? modalAccount.apiKey.preview : 'sk-...',
+                      onChange: (event) => {
+                        setModalKeyDraft(event.target.value)
+                        setConfirmClearKey('')
+                      },
+                    }))),
+                h('div', { style: S.row },
+                  h(ActionButton, {
+                    onClick: onAcquireKey,
+                    busy: busy === 'acquireKey',
+                    disabled: busy !== '' || modalKeyNeedsCredentials || state.credentialAvailable === false,
+                    title: modalKeyNeedsCredentials
+                      ? '需要先填写用户名和密码'
+                      : state.credentialAvailable === false
+                        ? '当前 DSH 组合没有凭据服务，无法自动获取并保存 Key'
+                        : undefined,
+                  }, modalKeySaved && modalAccount.apiKey?.source === 'auto' ? '重新自动获取模型 Key' : '自动获取模型 Key'),
+                  h(ActionButton, {
+                    onClick: onSaveKey,
+                    busy: busy === 'apiKey',
+                    disabled: modalKeyDraft.trim() === '' || busy !== '' || modalKeyNeedsCredentials,
+                    title: modalKeyNeedsCredentials
+                      ? '需要先填写用户名和密码'
+                      : modalKeyDraft.trim() === '' ? '先粘贴一个 API Key' : undefined,
+                  }, '保存这个 Key'),
+                  h(ActionButton, {
+                    onClick: onTestKey,
+                    busy: busy === 'testApiKey',
+                    disabled: (!modalKeySaved && modalKeyDraft.trim() === '') || busy !== '' || modalKeyNeedsCredentials,
+                    title: modalKeyNeedsCredentials
+                      ? '需要先填写用户名和密码'
+                      : !modalKeySaved && modalKeyDraft.trim() === '' ? '先粘贴一个 API Key' : undefined,
+                  }, modalKeySaved ? '验证连通性' : '验证并保存'),
+                  modalKeySaved
+                    ? (confirmClearKey === accountModal.id
+                      ? h('span', { style: { ...S.row, gap: 12 } },
+                        h(ActionButton, {
+                          tone: 'danger',
+                          onClick: onClearKey,
+                          busy: busy === 'clearKey',
+                        }, '确认删除（这个账号的模型将不可用）'),
+                        h(ActionButton, { onClick: () => setConfirmClearKey('') }, '取消'))
+                      : h(ActionButton, { onClick: () => setConfirmClearKey(accountModal.id) }, '删除 Key'))
+                    : null)),
+              h('div', { style: S.modalFooter },
+                h(ActionButton, { onClick: closeAccountModal, disabled: busy !== '' }, '取消'),
+                h(ActionButton, {
+                  tone: 'primary',
+                  onClick: accountModal.mode === 'add' ? onAddAccount : onSaveAccount,
+                  busy: busy === (accountModal.mode === 'add' ? 'addAccount' : `edit:${accountModal.id}`),
+                  disabled: modalUsername.trim() === ''
+                    || (accountModal.mode === 'add' && modalPassword === '')
+                    || busy !== '',
+                  title: modalUsername.trim() === '' || (accountModal.mode === 'add' && modalPassword === '')
+                    ? '需要用户名和密码'
+                    : undefined,
+                }, accountModal.mode === 'add' ? '确认添加' : '保存修改'))))
+          : null)
     }
 
     // ── 摘要行 ─────────────────────────────────────────────────
@@ -917,14 +2233,21 @@ window.__ModuleLoader__.load({
       const credited = state.creditedToday === true
       const loggedIn = state.checkedInToday === true
       const parts = []
+      const poolCount = Array.isArray(state.accounts) ? state.accounts.length : 0
       if (!accountSet) parts.push('未配置账号 · 点开填写')
       else if (credited) parts.push('今日已签到')
       else if (loggedIn) parts.push('今日已登录（未确认到账）')
       else parts.push('今日未签到')
+      if (poolCount > 1) parts.push(`${poolCount} 个账号`)
       // 账号有了但模型 Key 没有：模型调用会全部失败，值得在卡片上提示一句。
       if (accountSet && !keySet) parts.push('模型 Key 待获取')
       if (state.balance !== null && state.balance?.unknown !== true) parts.push(`余额 ${formatBalance(state.balance)}`)
       if (state.models.length > 0) parts.push(`${state.models.length} 个模型`)
+      // 模型挂了是会被用户立刻感知的事，摘要里值得占一格。
+      const statusDown = Array.isArray(state.modelStatus?.models)
+        ? state.modelStatus.models.filter(model => model?.status === 'down').length
+        : 0
+      if (statusDown > 0) parts.push(`${statusDown} 个模型不可用`)
 
       return h('span', { style: S.summary },
         h('span', { style: S.dot(credited, loggedIn && !credited) }),
@@ -941,6 +2264,26 @@ window.__ModuleLoader__.load({
           name: 'plugins.bundle.config',
           key: PACKAGE_NAME,
         }, (owner = {}) => (owner.view === 'summary' ? h(Summary) : h(Panel))))
+
+        // 「设置 → AgentRouter」独立一页：账号池、模型 Key、模型供应商、
+        // 刷新节奏与开关都在这里。插件页只留状态与日常动作。
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section',
+          id: 'agentrouter',
+          order: 35,
+          label: () => 'AgentRouter',
+        }, () => h(SettingsPage)))
+
+        // 模型切换菜单每一行的「最新心跳」格子。这个 slot 是 single：谁
+        // priority 最小谁独占渲染，所以登记时要把原赢家的内容继续委托画
+        // 出来（见 previousModelLabelEntry 的说明），不能只画自己。
+        ctx.slots.inject(MODEL_LABEL_SLOT, () => ctx.slots.register({
+          name: MODEL_LABEL_SLOT,
+          priority: MODEL_LABEL_PRIORITY,
+          inject: () => ({
+            renderPreviousLabel: (ownerProps) => renderPreviousModelLabel(ctx.slots, ownerProps),
+          }),
+        }, ModelHeartbeatLabel))
       },
     }
   },

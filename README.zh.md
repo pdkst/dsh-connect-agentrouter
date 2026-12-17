@@ -1,17 +1,20 @@
 # AgentRouter 连接器（`dsh-connect-agentrouter`）
 
-把 [AgentRouter](https://agentrouter.org) 接进 DeepSeek Harness：**登录领取每日免费额度**、**自动获取模型 Key**，并把它的模型注册成 DSH 的 LLM 供应商。模型请求失败还会自动重试 5 次，不把偶发故障甩给你。
+把 [AgentRouter](https://agentrouter.org) 接进 DeepSeek Harness：**登录领取每日免费额度**、**自动获取模型 Key**，并把它的模型注册成 DSH 的 LLM 供应商；面板上还能看站点「模型状态」看板（可用率、延迟、逐格心跳）。模型请求失败还会自动重试 5 次，不把偶发故障甩给你。
 
 ## 它做什么
 
 | 能力 | 说明 |
 | --- | --- |
 | 每日签到 | 站点没有签到按钮，每日额度由「登录」动作本身发放。插件保存站点账号密码，每天自动登录一次，读出余额与签到结果 |
-| 自动获取模型 Key | 不再需要手贴 API Key：登录拿到站点会话（`session` cookie + 用户 id，本站不发 `access_token`）后，插件在站点「令牌」页复用或创建名为 `dsh-connect-agentrouter` 的专用令牌，把它的 key 写进 DSH 凭据库，面板只显示掩码 |
-| 余额展示 | 插件面板显示当前余额（站点 quota ÷ `quota_per_unit`）与历史 |
-| 模型供应商 | 从站点 `/api/pricing` 拉模型目录，注册成 DSH 的 `agentrouter` 供应商，出现在模型选择器里 |
-| 本机转发 | 站点按 User-Agent 拦截客户端，插件在 `127.0.0.1` 起一个只供本机使用的转发端点，转发时换成站点放行的 UA |
-| 自动重试 | 上游 429/5xx、网络错误、以及「HTTP 200 里包着错误体」的假成功，都会自动退避重试，最多 5 次；仍失败才把真实原因报给 DSH 的对话界面 |
+| 账号池 | 支持多个站点账号：每个账号独立保存账号密码、模型 Key、签到开关、余额与历史。一个账号是「当前账号」，只有它的模型 Key 用于模型请求；勾选「自动签到（仅此账号）」的账号才会每天自动登录。账号的添加和编辑、模型 Key 的配置都在弹窗里完成 |
+| 自动获取模型 Key | 每个账号各有一把模型 Key，不再全局共用。登录拿到站点会话（`session` cookie + 用户 id，本站不发 `access_token`）后，插件在站点「令牌」页复用或创建名为 `dsh-connect-agentrouter` 的专用令牌，把它的 key 写进 DSH 凭据库。也可以手动粘贴、验证并保存或删除 Key；面板只显示掩码 |
+| 余额展示 | 插件面板显示当前账号的余额（站点 quota ÷ `quota_per_unit`）与历史。**进入面板立刻刷新一次**，之后每 3 分钟刷新一次（可在设置页调整，1–1440 分钟）；**不在面板里就不刷新** |
+| 模型供应商 | 从站点 `/api/pricing` 拉模型目录，注册成 DSH 的 `agentrouter` 供应商，出现在模型选择器里。模型目录由 Host 的定时器每 5 小时刷新一次（可设 1–168 小时），面板关着也会刷 |
+| 模型状态 | 读站点「模型状态」页（`/api/user/model-status`）的数据：近 24 小时可用率、首字延迟 P90、平均延迟，以及每个模型每 20 分钟一格的心跳。Host 每 5 分钟自动刷新，面板另每 30 秒同步一次显示；签到登录后也会顺手刷新，面板上能手动刷新 |
+| User-Agent 与思考等级 | 设置页提供 23 个客户端 User-Agent 预设和「自定义」，默认 Claude Code。也可选 DeepSeek Harness 直连（不经过本机转发、使用 DSH 自身 UA，是否可用需实测）。默认思考等级可选「不设置」、`off`、`minimal`、`low`、`medium`、`high`、`xhigh` 或 `max`，也能在 DSH 的模型选择器里按模型单独切换 |
+| 本机转发 | 默认在 `127.0.0.1` 起一个只供本机使用的转发端点，转发时把 UA 换成设置页选定的客户端标识；如果选「DeepSeek Harness」直连，则不启动转发，直接请求站点 `/v1` |
+| 自动重试 | 上游 429/5xx、网络错误、「HTTP 200 里包着错误体」的假成功，以及只回 usage 的空 SSE 流，都会自动退避重试，最多 5 次；仍失败才把真实原因报给 DSH 的对话界面 |
 
 ## 安装
 
@@ -22,13 +25,13 @@ dsh plugin add /path/to/dsh-connect-agentrouter
 
 或在 DSH 的 **Plugins → Add plugin** 里选择本地目录。
 
-装好后打开 **Plugins → AgentRouter 连接器**，按三步走：
+装好后到 DSH 的 **设置 → AgentRouter**，按三步走：
 
-1. **站点账号**：AgentRouter 的用户名 + 密码 → 点「保存账号」。
-2. **模型 Key**：点「自动获取模型 Key」——插件用这个账号登录站点、复用或创建一个专用令牌，把 key 存进 DSH 凭据库。（也可以到[令牌页](https://agentrouter.org/console/token)手动建一个粘进来兜底。）
-3. **验证**：点「立即签到」，看到余额就算通了；这一步会顺手确认模型 Key 是否可用。
+1. **账号池**：在「① 账号池」点「添加账号」，在弹窗里填 AgentRouter 用户名和站点密码，再点「确认添加」。成功后弹窗会留在该账号的编辑状态，可以接着配置模型 Key。可以添加多个账号，用「设为当前」挑一个当作当前账号（它决定用谁的模型 Key、读谁的模型状态）；每个账号勾选「自动签到（仅此账号）」后才会每天自动登录。编辑账号也走同一个弹窗，密码留空会保留原密码；模型 Key 也只在这个弹窗里配置。
+2. **模型 Key**：打开该账号的「添加/编辑」弹窗，在「模型 Key」区点「自动获取模型 Key」，插件会用该账号登录站点、复用或创建一个专用令牌，把 key 存进 DSH 凭据库。（也可以到[令牌页](https://agentrouter.org/console/token)手动创建后把 key 粘到该账号的弹窗里，点「验证并保存」）。新建弹窗里执行 Key 操作会先保存账号，再继续获取或验证。每个账号的 Key 各自独立，只有当前账号的 Key 用于模型请求。
+3. **验证**：在账号弹窗里点「验证连通性」；或回到 **Plugins → AgentRouter 连接器** 点「立即签到」，看到余额就算通了，这一步也会顺手确认该账号的模型 Key 是否可用。
 
-每次登录成功后插件都会自动同步一次模型 Key：手动贴的 key 一律不动，只有自己获取的 key 会先探活、失效才重建。所以正常情况下你只需要保存账号密码，别的事插件会自己做。
+每次登录成功后插件都会自动同步一次**该账号的**模型 Key：手动保存的 key 一律不动，只有自己获取的 key 会先探活、失效才重建。所以正常情况下你只需要保存账号密码，别的事插件会自己做。
 
 ## 模型请求自动重试
 
@@ -37,19 +40,21 @@ dsh plugin add /path/to/dsh-connect-agentrouter
 - **重试条件**：`408 / 409 / 425 / 429 / 500 / 502 / 503 / 504 / 529`，以及连接被重置、超时、DNS/连接失败等网络错误。
 - **不重试**：其它 `4xx`（`400 / 401 / 403 / 404 / 422`…）——那是 key、模型名或额度问题，重试只会让你多等，站点原始报错会原样显示。
 - **假成功也算失败**：网关偶尔用 `200` 包一个 `{"error":...}`，或 SSE 首片就是 `data: {"error":...}`。这两种在还没向你吐数据前都会重试。
+- **空流也重试**：AgentRouter 带 `stream_options.include_usage` 时，偶尔回一条只有 `choices: []`、usage 全 0 的块加 `data: [DONE]` 的「成功」响应。插件在收到第一段真正有内容的 delta 之前不会向客户端写任何字节，所以这种空流照样按上面的策略重试。
+- **补上缺失的 `finish_reason`**：AgentRouter 的纯文本 SSE 往往正常输出内容、发完 `data: [DONE]` 却没有 `finish_reason`，pi-ai 因此报 `Stream ended without finish_reason`，DSH 又把它当断流白白重试。插件会在这类流的 `[DONE]` 前补一个 `finish_reason: "stop"` 的收尾块（有工具调用时补 `"tool_calls"`）；上游本来就带 `finish_reason` 的流一个字节都不改。没等到 `[DONE]` 就结束的流不补——那是真截断，仍按中断处理。
 - **退避**：间隔从 `retryBaseMs`（默认 800ms）开始翻倍、带 ±10% 抖动，上限 `retryMaxDelayMs`（默认 8s）；上游给了 `Retry-After` 就按它来。
 - **额度**：默认重试 5 次（共 6 次尝试）。用尽后返回 HTTP 429/502 + `agentrouter_retry_exhausted`，`message` 里写明尝试次数和最后一次的真实原因，DSH 会把它显示在对话里。
-- **已经开始下发的内容不重试**：流式回复一旦开始向客户端写字节就不再重试（否则会拼出两个半截回复），只能中断本次响应让你重发。
+- **提交后才不再重试**：只有读到第一段有内容的 delta（文本、思考或工具调用）之后，才开始向客户端写响应，之后不再重试；在那之前的空流、错误块都可以安全重试。
 
-面板「高级信息」里能看到当前策略和运行统计（请求数、触发重试数、重试后仍失败数）。
+「设置 → AgentRouter」的「高级信息」里能看到当前策略和运行统计（请求数、触发重试数、重试后仍失败数）。
 
 ## 重要前提：GitHub 注册的账号要先设密码
 
-站点支持 GitHub OAuth 登录。如果你**一直只用 GitHub 登录、从没设过站点密码**，插件无法用密码登录——请先到 AgentRouter **个人设置 → 修改密码**设置一个密码，再用它填进插件。插件面板上也有这条提示。
+站点支持 GitHub OAuth 登录。如果你**一直只用 GitHub 登录、从没设过站点密码**，插件无法用密码登录——请先到 AgentRouter **个人设置 → 修改密码**设置一个密码，再用它填进插件。「设置 → AgentRouter」里也有这条提示。
 
-## 为什么需要本机转发
+## User-Agent 与本机转发
 
-AgentRouter 对 `/v1/*` 做了客户端检测：只放行 `claude-cli`、`codex_cli_rs`、`cline` 等特定客户端的 User-Agent，其余（包括 DSH 自己的 `deepseek-harness/<version>`）一律返回
+AgentRouter 对 `/v1/*` 做了客户端检测：默认只放行 `claude-cli`、`codex_cli_rs`、`cline` 等特定客户端的 User-Agent；DSH 自己的 `deepseek-harness/<version>` 是否被放行取决于站点当前策略，常常会返回
 
 ```json
 {"error":{"message":"unauthorized client detected, contact support for assistance"},"type":"unauthorized_client_error"}
@@ -57,16 +62,18 @@ AgentRouter 对 `/v1/*` 做了客户端检测：只放行 `claude-cli`、`codex_
 
 **这个报错与 API Key 是否正确无关**——换个 key 也一样。
 
-而 DSH 会在每个 provider 请求上强制写入自己的 attribution User-Agent，profile 的 `headers` 改不掉它。所以插件在 `127.0.0.1` 上起了一个转发端点：
+DSH 会在每个 provider 请求上强制写入自己的 attribution User-Agent，profile 的 `headers` 改不掉它。所以插件默认在 `127.0.0.1` 上起一个转发端点：
 
 - 只监听回环地址，外网访问不到；
 - 路径里带一段启动时随机生成的 token，同机其它进程猜不到；
 - 只放行 `/v1/*`，不转发站内其它接口；
-- 请求体的 `Authorization` 原样保留，SSE 流式响应逐块直通、不缓冲。
+- 请求体的 `Authorization` 原样保留；SSE 流式响应先等到第一段有内容的 delta 才下发，之后逐块直通，只在缺 `finish_reason` 的流末尾 `[DONE]` 前补一个收尾块。
 
-供应商的 `baseURL` 指向这个端点，由它补上站点放行的 UA 再发出去。
+选择非直连的 UA 预设时，供应商的 `baseURL` 指向这个端点，由它补上选定的 UA 再发出去。设置页的 User-Agent 列表有 23 个预设和一个「自定义」；保存后的 UA 变更会重建模型供应商，直连与转发模式切换时也会启停这个回环端点。
 
-**风险提示**：这份白名单是站点侧的实现细节，随时可能变。若某天调用开始返回 `unauthorized client detected`，请更新插件配置里的 `proxyUserAgent` 为当时被放行的客户端标识。
+也可以把 User-Agent 选成「DeepSeek Harness」。这种模式**不经过本机转发**，直接请求站点的 `/v1` 并使用 DSH 自身的 User-Agent，界面会提示「直连需实测」。保存后请在模型选择器里实际发一条消息验证；如果仍返回 `unauthorized client detected`，请换回其他预设或自定义 UA。
+
+**风险提示**：这份白名单是站点侧的实现细节，随时可能变。若某天调用开始返回 `unauthorized client detected`，请到「设置 → AgentRouter → 模型请求与刷新」换一个 UA 预设（或「自定义」）并保存。`cordis.yml` 中的旧 `proxyUserAgent` 仍可读取，但已不推荐手写；新配置请用 `userAgent` / `customUserAgent`。
 
 ## 配置项
 
@@ -75,29 +82,53 @@ AgentRouter 对 `/v1/*` 做了客户端检测：只放行 `claude-cli`、`codex_
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `baseUrl` | `https://agentrouter.org` | 站点根地址 |
-| `proxyUserAgent` | `claude-cli/2.0.1 (external, cli)` | 转发时携带的 User-Agent |
+| `userAgent` | `claude-code` | 模型请求的 User-Agent 预设 id；`deepseek-harness` 表示直连并使用 DSH 自身 UA，`custom` 表示读取 `customUserAgent` |
+| `customUserAgent` | `''` | `userAgent=custom` 时的自定义 User-Agent，1–256 字符且不能换行 |
+| `reasoningEffort` | `''` | 默认思考等级：`''`（不设置，由模型选择器决定）、`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` |
 | `timeZone` | `Asia/Shanghai` | 判断「今天」用的时区 |
 | `enableProvider` | `true` | 是否注册模型供应商（关掉则只签到） |
 | `providerId` | `agentrouter` | 模型选择器里的 provider id |
 | `displayName` | `AgentRouter` | 供应商展示名 |
-| `apiKeyRef` | `AGENTROUTER_API_KEY` | API Key 在凭据库里的引用名 |
+| `apiKeyRef` | `AGENTROUTER_API_KEY` | 模型 Key 凭据引用名的前缀；每个账号实际使用 `<apiKeyRef>_<ACCOUNT_ID>`。没有账号时仍读取旧全局引用 |
 | `retryMinutes` | `30` | 签到失败后的重试间隔 |
 | `tickMinutes` | `5` | 调度轮询间隔（只在今天还没签成功时才真的请求） |
 | `defaultContextWindow` | `200000` | 模型上下文窗口 |
 | `defaultMaxTokens` | `32000` | 模型最大输出 |
-| `enableCheckIn` | `true` | 是否每天自动签到（面板上的开关会覆盖这个初始值） |
+| `enableCheckIn` | `true` | 是否每天自动签到（「设置 → AgentRouter」里的开关会覆盖这个初始值） |
+| `balanceRefreshMinutes` | `3` | 面板打开时余额刷新间隔（分钟，1–1440）；「设置 → AgentRouter」里保存的值会覆盖它 |
+| `modelRefreshHours` | `5` | Host 后台刷新模型目录的间隔（小时，1–168）；与面板是否打开无关 |
 | `fallbackModels` | `[]` | 站点目录拉不到时的兜底模型 id 列表 |
 | `retries` | `5` | 模型请求失败后的自动重试次数（0 = 不重试） |
 | `retryBaseMs` | `800` | 首次重试间隔（毫秒），之后指数增长 |
 | `retryMaxDelayMs` | `8000` | 单次重试等待上限（毫秒） |
 | `autoTokenName` | `dsh-connect-agentrouter` | 自动获取模型 Key 时在站点「令牌」页使用的令牌名 |
 
-## 面板上能做什么
+旧的 `proxyUserAgent` 仍被兼容读取：命中已知预设会映射回对应的 `userAgent`，其他字符串则迁移为 `userAgent: 'custom'` 与 `customUserAgent`，新配置请不要再手写它。
 
-- **① 站点账号**：填站点用户名密码。旁边的「立即签到」手动补跑一次登录；「暂停自动签到」只停自动调度，手动登录仍然可用。
-- **② 模型 Key**：「自动获取模型 Key」一键完成登录 → 建令牌 → 存凭据；标签上会标出当前 key 是「自动获取」还是「手动填写」。手动输入框保留为兜底，「验证并保存」会先探一次站点再落库。
-- **模型供应商**：「停用 / 启用供应商」把 AgentRouter 从 DSH 模型选择里摘掉或接回来（不影响签到）。注册失败时这里会显示原因，并给「重新注册」。
-- **高级信息**：供应商 ID、转发地址、凭据名、转发 UA、重试策略与转发统计都折在这里，日常不用看。
+## 插件页上能做什么
+
+**Plugins → AgentRouter 连接器** 这一页只放状态与日常动作，所有配置都在「设置 → AgentRouter」里：
+
+- **状态**：今日签到结果、当前账号余额、模型 Key 的来源与掩码、模型供应商是否注册，都在这里一眼看到。
+- **账号池（只读）**：每个账号一张卡片，显示用户名、是否当前账号、今日签到状态、余额和最近一次结果。卡片上的「立即签到」「刷新余额」只作用于这个账号，顶部的「全部签到」「全部刷新余额」会对整个账号池执行；添加/编辑/删除、设为当前、是否「自动签到（仅此账号）」都在「设置 → AgentRouter」里。
+- **刷新节奏**：进入插件页立刻刷新一次余额，之后按设置的间隔（默认 3 分钟）重复；**离开插件页就停，不在页面时不发请求**。模型目录由 Host 的定时器每 5 小时刷新一次（与插件页是否打开无关）。模型状态由 Host 每 5 分钟后台刷新一次，与面板是否打开无关；面板还会每 30 秒同步一次显示状态。
+- **模型状态**：读站点[模型状态](https://agentrouter.org/console/model-status)页的数据。顶部汇总近 24 小时可用率与可用模型数；每个模型一行，列出整体状态、可用率、首字延迟 P90、平均延迟和心跳条（绿=可用，黄=异常，红=不可用，灰=无调用，鼠标悬停看具体时间）。每一格代表 20 分钟；若最后一格是灰色（无调用），卡片上的「最近有效心跳」和 DSH 模型切换菜单都会向前取最近一个非灰心跳，全部为灰或没有心跳时才显示无调用。签到登录后会顺手刷新；也可以点「刷新状态」——此时没有可复用的登录会话就会用已保存的账号登录一次（登录即签到，不会重复发放额度）。读不到会写明原因，不会编一份假状态。同一个色块也会出现在 DSH 的模型切换菜单里：每个模型名后面画最近有效心跳（末格为灰时向前取），悬停看时间、等级和近 24 小时可用率；输入框里常驻的模型名不画。
+- **签到历史**：每次签到尝试的结果与余额，可展开查看。
+
+## 「设置 → AgentRouter」：所有配置都在这里
+
+插件在 DSH 的 **设置 → AgentRouter** 注册了独立页面（`settings.section` slot），账号池（含每个账号的模型 Key）、模型供应商、User-Agent 与思考等级、刷新节奏和开关都在这一页：
+
+- **① 账号池**：每个账号一张卡片，显示用户名、余额、签到状态、模型 Key 状态和当前账号标记；可以「添加账号」「编辑」「删除」（二次确认）、「设为当前」。添加/编辑都在弹窗里完成，编辑时密码留空保留原密码；模型 Key 的输入、获取、验证和删除也都在这个弹窗里。每个账号都有「自动签到（仅此账号）」开关，只有勾选的账号才会每天自动登录。
+- **模型 Key**：每个账号各有独立的 Key 和状态（未配置、自动获取或手动填写），卡片只显示只读状态，Key 的操作都在账号的添加/编辑弹窗里。在弹窗的「模型 Key」区点「自动获取模型 Key」，会为该账号登录 → 建令牌 → 存凭据；已有自动获取的 Key 时按钮为「重新自动获取模型 Key」。也可以手动粘贴 Key 后「保存这个 Key」；未配置时「验证并保存」会先探活再落库，已有 Key 时可点「验证连通性」，验证通过也会自动保存草稿。新建弹窗中执行这些 Key 操作会先保存账号再继续。删除 Key 需要二次确认；当前账号删掉 Key 后模型将不可用。
+- **模型供应商**：开关是否把 AgentRouter 从 DSH 模型选择里摘掉或接回来（不影响签到）；「同步模型列表」重新拉目录；「高级信息」里有供应商 ID、请求地址、凭据名、User-Agent、重试策略与转发统计，「查看模型列表」展开当前目录。
+- **模型请求与刷新**：模型请求的 User-Agent 可选 23 个预设或「自定义」（1–256 字、不能换行），默认 Claude Code；非直连时由本机回环转发改写 UA，选择「DeepSeek Harness」则直连并使用 DSH 自身 UA（「直连需实测」）。可设默认思考等级：「不设置」由模型选择器决定，`off` 不发送思考参数，其他等级从 `minimal` 到 `max`；也可以在 DSH 模型选择器里按模型单独选。余额刷新间隔（分钟，1–1440，默认 3）和模型目录刷新间隔（小时，1–168，默认 5）也在这里设置，改完点「保存设置」才会生效。
+- **开关**：「每天自动签到」和「启用模型供应商」。这两个开关改完立即生效，不受刷新节奏的保存影响。
+- **当前配置**：站点地址、时区、自动令牌名等只读信息。
+
+刷新间隔、User-Agent 与默认思考等级都在点「保存设置」后生效；保存 UA 会重建模型供应商，并在回环转发与直连之间切换。模型目录和模型状态的 Host 定时器不受面板开关影响；余额定时器只随插件页挂载而建立，插件页关闭即清除。
+
+插件页里不再放这些配置，只留状态、签到与刷新余额这些日常动作。
 
 面板会区分三种状态，不会把「登录了但站点没确认到账」说成「已签到」：
 
@@ -111,9 +142,9 @@ AgentRouter 对 `/v1/*` 做了客户端检测：只放行 `claude-cli`、`codex_
 
 ## 数据与隐私
 
-- 账号密码存在 **DSH 凭据库**（`grant` 记录，key = `dsh-connect-agentrouter/account`），不写配置文件、不进日志。
-- 模型 Key 存在 DSH 凭据库的 `AGENTROUTER_API_KEY` 引用下，因此也能在 DSH 的凭据设置里看到与清除。自动获取时插件会在你站点账号下建一个名为 `dsh-connect-agentrouter` 的令牌，删掉插件不会自动删这个令牌，需要时到站点「令牌」页自行删除。
-- 签到状态与历史存在 `$DSH_HOME/connect-agentrouter/state.json`，只有日期、余额、结果摘要，**不含密码与 Key**。
+- 每个账号的密码存在 **DSH 凭据库**（`grant` 记录，key = `dsh-connect-agentrouter/account-<账号 id>`），不写配置文件、不进日志。旧版单账号的 `dsh-connect-agentrouter/account` 记录会在首次加载时自动迁到账号池并删除。
+- 每个账号的模型 Key 存在 DSH 凭据库的独立引用下（`<apiKeyRef>_<ACCOUNT_ID>`，默认前缀 `AGENTROUTER_API_KEY`），因此也能在 DSH 的凭据设置里看到与清除。当前账号的引用会写入模型供应商的 `apiKeyEnv`；切换当前账号或删除 Key 会同步更新。升级时若发现旧版全局 `AGENTROUTER_API_KEY`，会迁给有归属的账号（无归属则给当前账号）并删掉旧全局引用。自动获取时插件会在你站点账号下建一个名为 `dsh-connect-agentrouter` 的令牌，删掉插件不会自动删这个令牌，需要时到站点「令牌」页自行删除。
+- 签到状态、账号池（`accounts`、`activeAccountId`，含每个账号的 Key 掩码与来源）、刷新间隔与 User-Agent/默认思考等级设置、历史与最近一次模型状态快照存在 `$DSH_HOME/connect-agentrouter/state.json`，不保存密码、完整 Key 与会话 cookie，只保存摘要和掩码（登录会话只留在内存里，用于复用读取用户态接口）。旧版 v1 state 会在首次加载时自动升级成 v2。
 - 插件不收集、不上报任何数据。
 
 ## 已知限制
