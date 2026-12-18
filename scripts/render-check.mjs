@@ -133,6 +133,7 @@ const FULL_STATE = {
     },
   ],
   settings: {
+    baseUrl: 'https://agentrouter.org',
     balanceRefreshMinutes: 3,
     modelRefreshMinutes: 300,
     userAgent: 'claude-code',
@@ -457,6 +458,34 @@ globalThis.fetch = async (url, init) => {
   if (body.method === 'saveApiKey') {
     return { ok: true, status: 200, json: async () => ({ ok: true, result: { saved: true } }) }
   }
+  if (body.method === 'reorderAccounts') {
+    const ids = Array.isArray(body.params?.ids) ? body.params.ids : []
+    const byId = new Map((stateForFetch.accounts ?? []).map(account => [account.id, account]))
+    stateForFetch = {
+      ...stateForFetch,
+      accounts: ids.map(id => byId.get(id)).filter(Boolean),
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, result: { ids } }) }
+  }
+  if (body.method === 'saveSettings' && body.params?.baseUrl !== undefined) {
+    const baseUrl = String(body.params.baseUrl).trim().replace(/\/+$/, '')
+    stateForFetch = {
+      ...stateForFetch,
+      settings: { ...stateForFetch.settings, baseUrl },
+      site: { ...stateForFetch.site, baseUrl, version: 'mirror-test' },
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        result: { settings: stateForFetch.settings, siteChanged: true, siteWarnings: [] },
+      }),
+    }
+  }
+  if (body.method === 'refreshBalance') {
+    return { ok: true, status: 200, json: async () => ({ ok: true, result: { ok: true, state: stateForFetch } }) }
+  }
   if (body.method === 'saveSettings' && body.params?.keyStrategy !== undefined) {
     const nextStrategy = body.params.keyStrategy
     const nextFixed = nextStrategy === 'fixed' ? (body.params.keyAccountId ?? '') : ''
@@ -667,6 +696,7 @@ await check('apply 不抛错', () => loaded.exports.apply(fakeCtx))
 const configEntry = (slotEntries.get('plugins.bundle.config') ?? [])[0]
 const labelEntry = (slotEntries.get('conversation.input.model.label') ?? [])[0]
 const settingsEntry = (slotEntries.get('settings.section') ?? [])[0]
+const composerBalanceEntry = (slotEntries.get('conversation.input.right') ?? [])[0]
 await check('注册到 plugins.bundle.config', () => {
   if (configEntry === undefined) {
     throw new Error(`注册到 ${registered?.options?.name}`)
@@ -686,6 +716,13 @@ await check('注册到设置页 settings.section', () => {
   if (typeof settingsEntry.options.label !== 'function' || settingsEntry.options.label() !== 'AgentRouter') {
     throw new Error('设置页导航标签不对')
   }
+})
+await check('注册模型选择器左侧的余额槽位（conversation.input.right）', () => {
+  if (composerBalanceEntry === undefined) throw new Error('没有注册 conversation.input.right')
+  if (composerBalanceEntry.options.id !== 'dsh-connect-agentrouter-composer-balance') {
+    throw new Error(`id = ${composerBalanceEntry.options.id}`)
+  }
+  if (composerBalanceEntry.options.order !== 10) throw new Error(`order = ${composerBalanceEntry.options.order}`)
 })
 
 const View = configEntry.component
@@ -785,6 +822,31 @@ await check('Key 区标注来源为自动获取', () => {
     throw new Error('Key 来源或掩码没显示')
   }
 })
+await check('站点地址是可编辑输入并预填当前地址', () => {
+  const input = settings.container.querySelector('input[type="url"]')
+  if (input === null) throw new Error('没有站点地址输入框')
+  if (input.value !== 'https://agentrouter.org') throw new Error(`当前站点地址 ${input.value}`)
+  const label = input.closest('label')
+  if (label === null || !(label.textContent ?? '').includes('站点地址')) throw new Error('输入框没有标为站点地址')
+  const heading = [...settings.container.querySelectorAll('span')]
+    .find(node => (node.textContent ?? '').trim() === '站点')
+  if (heading === undefined) throw new Error('没有站点分区标题')
+})
+await check('当前配置在最下面，高级信息合并进同一条分区', () => {
+  const configIndex = settingsText.indexOf('当前配置')
+  const advancedIndex = settingsText.indexOf('高级信息')
+  if (configIndex < 0 || advancedIndex < 0) throw new Error('缺少当前配置或高级信息入口')
+  if (advancedIndex < configIndex) throw new Error('高级信息仍在当前配置之前')
+  if (configIndex < settingsText.indexOf('开关')) throw new Error('当前配置不在页面下方的配置区')
+  if (settingsText.includes('诊断信息')) throw new Error('当前配置与诊断信息仍是两个分区')
+  const section = settings.container.querySelector('[data-section="current-config"]')
+  if (section === null) throw new Error('没有标记当前配置分区')
+  const text = section.textContent ?? ''
+  if (!text.includes('高级信息') || !text.includes('站点版本') || !text.includes('余额换算')) {
+    throw new Error('当前配置分区缺少高级信息入口或基础信息')
+  }
+  if (text.includes('失败自动重试')) throw new Error('高级字段默认应折叠')
+})
 await check('模型 Key 取值方式放在账号池里，默认手动并提供三种选项', () => {
   const strategySelect = [...settings.container.querySelectorAll('select')]
     .find(node => [...node.options].some(option => option.value === 'round-robin'))
@@ -854,6 +916,24 @@ await check('切换取值方式立即调 saveSettings，固定账号可单独选
   stateForFetch = FULL_STATE
   await settle()
 })
+await check('手动取值时提供「当前账号」选择器，切换立即调 setActiveAccount', async () => {
+  const findActive = () => [...settings.container.querySelectorAll('select')]
+    .find(node => [...node.options].some(option => option.value === 'acc-1')
+      && [...node.options].some(option => option.value === 'acc-2')
+      && node.value === 'acc-1')
+  const select = findActive()
+  if (select === undefined) throw new Error('手动取值下没有出现当前账号选择器')
+  if (!settings.text().includes('当前账号（手动取值用它）')) throw new Error('当前账号选择器没有标注用途')
+  rpcCalls.length = 0
+  setSelectValue(select, 'acc-2')
+  await settle()
+  const call = rpcCalls.find(entry => entry.method === 'setActiveAccount')
+  if (call === undefined) {
+    throw new Error(`没有发出 setActiveAccount：${rpcCalls.map(entry => entry.method).join(', ') || '（无）'}`)
+  }
+  if (call.params?.id !== 'acc-2') throw new Error(`params = ${JSON.stringify(call.params)}`)
+  rpcCalls.length = 0
+})
 
 // ── 设置页（settings.section） ─────────────────────────────────
 console.log('\n[4c] 设置页')
@@ -862,6 +942,17 @@ await check('设置页承载签到、账号池、模型状态、历史与全部�
     if (!settingsText.includes(label)) throw new Error(`缺少「${label}」`)
   }
   if (settingsText.includes('② 模型 Key')) throw new Error('设置页还残留旧的全局 Key 分区')
+})
+await check('模型状态内容位于模型供应商分区的框内', () => {
+  const section = settings.container.querySelector('[data-section="provider-status"]')
+  if (section === null) throw new Error('没有标记模型供应商分区')
+  const text = section.textContent ?? ''
+  if (!text.includes('模型供应商与状态') || !text.includes('数据来自站点「模型状态」页')) {
+    throw new Error('模型状态内容没有包在模型供应商分区里')
+  }
+  if (!text.includes('98.76%') || !text.includes('deepseek-v4.1-flash') || !text.includes('最近有效心跳')) {
+    throw new Error('模型状态卡片没有和模型供应商分区在一起')
+  }
 })
 await check('账号卡片不再放模型 Key 的输入和操作', () => {
   const labels = [...settings.container.querySelectorAll('button')].map(b => (b.textContent ?? '').trim())
@@ -1343,14 +1434,19 @@ await check('点「查看模型列表」展开表格', async () => {
 })
 await check('点「高级信息」展开重试与转发统计', async () => {
   await clickButton(settings2.container, '高级信息')
-  const text = settings2.text()
+  const section = settings2.container.querySelector('[data-section="current-config"]')
+  if (section === null) throw new Error('没有当前配置分区')
+  const text = section.textContent ?? ''
   if (!text.includes('失败自动重试') || !text.includes('转发统计')) {
     throw new Error('高级信息里缺少重试/统计行')
   }
   if (!text.includes('最多 5 次（共 6 次尝试）')) throw new Error('重试次数没渲染')
   if (!text.includes('请求 12 次')) throw new Error('转发统计没渲染')
   if (!text.includes('127.0.0.1')) throw new Error('高级信息里没有转发 baseURL')
-  if (!text.includes('unauthorized client detected')) throw new Error('缺少 UA 门禁说明')
+  if (!text.includes('模型供应商 ID')) throw new Error('展开后丢了基础配置行')
+  const duplicateIdRow = [...section.querySelectorAll('td')].some(node => (node.textContent ?? '').trim() === '供应商 ID')
+  if (duplicateIdRow) throw new Error('高级信息仍重复显示供应商 ID')
+  if (!settings2.text().includes('unauthorized client detected')) throw new Error('缺少 UA 门禁说明')
 })
 await check('点「设为当前」发出 setActiveAccount', async () => {
   rpcCalls.length = 0
@@ -1498,6 +1594,98 @@ await check('删除账号需要二次确认，确认后发出 clearAccount', asy
 settings2.unmount()
 settings.unmount()
 page.unmount()
+
+// ── 站点地址、账号排序 ──────────────────────────────────────────
+console.log('\n[5b] 站点地址与账号拖动排序')
+await check('修改站点地址发 saveSettings({ baseUrl }) 并回填归一化结果', async () => {
+  stateForFetch = FULL_STATE
+  const view = await mount(React.createElement(SettingsView))
+  try {
+    const input = view.container.querySelector('input[type="url"]')
+    if (input === null) throw new Error('没有站点地址输入框')
+    setInputValue(input, 'https://mirror.example.com/api/')
+    await settle()
+    rpcCalls.length = 0
+    await clickExact(view.container, '保存站点地址')
+    const call = rpcCalls.find(entry => entry.method === 'saveSettings')
+    if (call === undefined) throw new Error(`没有发出 saveSettings：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+    if (call.params?.baseUrl !== 'https://mirror.example.com/api/') {
+      throw new Error(`params = ${JSON.stringify(call.params)}`)
+    }
+    if (call.params?.balanceRefreshMinutes !== undefined) throw new Error('保存站点地址不该顺带提交刷新表单')
+    const savedInput = view.container.querySelector('input[type="url"]')
+    if (savedInput?.value !== 'https://mirror.example.com/api') {
+      throw new Error(`保存后地址没有回填归一化值：${savedInput?.value}`)
+    }
+    if (!view.text().includes('站点地址已保存，站点状态与模型目录已按新地址重新读取')) {
+      throw new Error(`保存成功提示不对：${view.text().slice(0, 180)}`)
+    }
+    if (!view.text().includes('https://mirror.example.com/api') || !view.text().includes('mirror-test')) {
+      throw new Error('保存后页面没有刷新站点信息')
+    }
+  } finally {
+    view.unmount()
+    stateForFetch = FULL_STATE
+  }
+})
+
+await check('账号卡片可键盘 ↑ 排序，发出完整的新顺序', async () => {
+  stateForFetch = FULL_STATE
+  const view = await mount(React.createElement(SettingsView))
+  try {
+    const handles = [...view.container.querySelectorAll('button[aria-label^="拖动排序"]')]
+    if (handles.length !== 2) throw new Error(`拖动柄数量 ${handles.length}`)
+    if (handles[0].getAttribute('draggable') !== 'true') throw new Error('拖动柄不可拖')
+    if (!view.text().includes('拖动账号卡片左侧的 ⋮⋮ 手柄调整顺序')) throw new Error('缺少拖动排序提示')
+    rpcCalls.length = 0
+    handles[1].dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }))
+    await settle()
+    const call = rpcCalls.find(entry => entry.method === 'reorderAccounts')
+    if (call === undefined) throw new Error(`没有发出 reorderAccounts：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+    if (call.params?.ids?.join() !== 'acc-2,acc-1') throw new Error(`ids = ${JSON.stringify(call.params?.ids)}`)
+    const cards = [...view.container.querySelectorAll('[data-account-id]')]
+    if (cards.map(card => card.getAttribute('data-account-id')).join() !== 'acc-2,acc-1') {
+      throw new Error(`界面顺序没更新：${cards.map(card => card.getAttribute('data-account-id')).join()}`)
+    }
+  } finally {
+    view.unmount()
+    stateForFetch = FULL_STATE
+  }
+})
+
+await check('拖动账号柄到另一张卡片后半区可排序，并高亮插入位置', async () => {
+  stateForFetch = FULL_STATE
+  const view = await mount(React.createElement(SettingsView))
+  try {
+    const handles = () => [...view.container.querySelectorAll('button[aria-label^="拖动排序"]')]
+    const handle = handles()[0]
+    handle.dispatchEvent(new dom.window.Event('dragstart', { bubbles: true, cancelable: true }))
+    await settle()
+    const target = view.container.querySelector('[data-account-id="acc-2"]')
+    if (target === null) throw new Error('找不到目标账号卡')
+    target.getBoundingClientRect = () => ({ top: 0, bottom: 100, height: 100, left: 0, right: 300, width: 300, x: 0, y: 0, toJSON: () => ({}) })
+    target.dispatchEvent(new dom.window.MouseEvent('dragover', { bubbles: true, cancelable: true, clientY: 75 }))
+    await settle()
+    const highlighted = view.container.querySelector('[data-account-id="acc-2"]')
+    if (highlighted?.getAttribute('data-drop-position') !== 'after') {
+      throw new Error(`插入位置提示 = ${highlighted?.getAttribute('data-drop-position')}`)
+    }
+    rpcCalls.length = 0
+    const dropTarget = view.container.querySelector('[data-account-id="acc-2"]')
+    dropTarget.dispatchEvent(new dom.window.MouseEvent('drop', { bubbles: true, cancelable: true, clientY: 75 }))
+    await settle()
+    const call = rpcCalls.find(entry => entry.method === 'reorderAccounts')
+    if (call === undefined) throw new Error(`没有发出 reorderAccounts：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+    if (call.params?.ids?.join() !== 'acc-2,acc-1') throw new Error(`ids = ${JSON.stringify(call.params?.ids)}`)
+    const cards = [...view.container.querySelectorAll('[data-account-id]')]
+    if (cards.map(card => card.getAttribute('data-account-id')).join() !== 'acc-2,acc-1') {
+      throw new Error(`拖放后界面顺序不对：${cards.map(card => card.getAttribute('data-account-id')).join()}`)
+    }
+  } finally {
+    view.unmount()
+    stateForFetch = FULL_STATE
+  }
+})
 
 // 余额自动刷新：进入面板刷一次，之后按设置里的间隔重复；离开面板就停。
 await check('面板打开时立刻刷新一次余额，并按设置的间隔开定时器', async () => {
@@ -1738,6 +1926,114 @@ await check('没有别的插件可委托时，宿主兜底版式仍显示 name +
   if (!text.includes('DeepSeek V4.1 Flash') || !text.includes('限时')) throw new Error(`fallback = ${text}`)
 })
 optionLabel.unmount()
+
+// ── 模型选择器左侧的余额 ────────────────────────────────────────
+console.log('\n[9] 模型选择左侧余额')
+stateForFetch = FULL_STATE
+let currentProjection = {
+  next: { provider: 'agentrouter', model: 'deepseek-v4.1-flash' },
+  lastUsed: null,
+}
+const composerBalanceElement = () => React.createElement(composerBalanceEntry.component, {
+  useProjection: () => currentProjection,
+})
+const balanceView = await mount(composerBalanceElement())
+try {
+  await check('选中的是 AgentRouter 模型时，余额显示在 conversation.input.right', () => {
+    const button = balanceView.container.querySelector('[data-agentrouter-balance]')
+    if (button === null) throw new Error('没有渲染余额读数')
+    if (button.textContent !== '余额 $1.2345') throw new Error(`余额文本 = ${button.textContent}`)
+  })
+  await check('余额 tooltip 说明账号与点击刷新，按钮可访问', () => {
+    const button = balanceView.container.querySelector('[data-agentrouter-balance]')
+    const title = button?.getAttribute('title') ?? ''
+    if (!title.includes('账号 demo@example.com')) throw new Error(`title 没有账号：${title}`)
+    if (!title.includes('点击刷新余额')) throw new Error(`title 没有刷新提示：${title}`)
+    if (button?.disabled !== false) throw new Error('有余额读数的按钮不该禁用')
+    if (button?.getAttribute('aria-label') !== title) throw new Error('aria-label 与 title 不一致')
+  })
+  await check('切到非 AgentRouter 模型后余额立即隐藏', async () => {
+    currentProjection = { next: { provider: 'deepseek-official', model: 'deepseek-chat' }, lastUsed: null }
+    balanceView.root.render(composerBalanceElement())
+    await settle()
+    if (balanceView.container.querySelector('[data-agentrouter-balance]') !== null) {
+      throw new Error('非 AgentRouter 模型仍显示余额')
+    }
+    if ((balanceView.text() ?? '').trim() !== '') throw new Error(`隐藏后仍留下文字：${balanceView.text()}`)
+  })
+  await check('切回 AgentRouter 模型后余额重新显示', async () => {
+    currentProjection = {
+      next: null,
+      lastUsed: { provider: 'agentrouter', model: 'gemini-4-carbon' },
+    }
+    balanceView.root.render(composerBalanceElement())
+    await settle()
+    if (balanceView.container.querySelector('[data-agentrouter-balance]') === null) {
+      throw new Error('用 lastUsed 的 AgentRouter 模型时没有恢复余额')
+    }
+    if (!balanceView.text().includes('余额 $1.2345')) throw new Error(`恢复后的文本 = ${balanceView.text()}`)
+  })
+  await check('点击余额会按当前 Key 账号 refreshBalance 并展示返回的新余额', async () => {
+    stateForFetch = {
+      ...FULL_STATE,
+      accounts: FULL_STATE.accounts.map((account, index) => index === 0
+        ? {
+          ...account,
+          balance: {
+            ...account.balance,
+            quota: 1728350,
+            balance: 3.4567,
+            at: new Date().toISOString(),
+          },
+        }
+        : account),
+    }
+    rpcCalls.length = 0
+    const button = balanceView.container.querySelector('[data-agentrouter-balance]')
+    button.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+    await settle()
+    const call = rpcCalls.find(entry => entry.method === 'refreshBalance')
+    if (call === undefined) throw new Error(`没有发出 refreshBalance：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+    if (call.params?.accountId !== 'acc-1' || call.params?.all === true) {
+      throw new Error(`params = ${JSON.stringify(call.params)}`)
+    }
+    if (!balanceView.text().includes('余额 $3.4567')) throw new Error(`刷新后的余额文本 = ${balanceView.text()}`)
+  })
+  await check('轮询 / 固定策略选中的账号余额才显示在模型选择左侧', async () => {
+    currentProjection = {
+      next: { provider: 'agentrouter', model: 'deepseek-v4.1-flash' },
+      lastUsed: null,
+    }
+    stateForFetch = {
+      ...FULL_STATE,
+      accounts: FULL_STATE.accounts.map((account, index) => index === 1
+        ? {
+          ...account,
+          balance: { quota: 938750, balance: 1.8775, usedQuota: 0, group: 'default', username: 'pool2', at: new Date().toISOString() },
+        }
+        : account),
+      keyRouting: { ...FULL_STATE.keyRouting, strategy: 'fixed', fixedAccountId: 'acc-2', selectedAccountId: 'acc-2' },
+    }
+    // state() 的读取会 publish 最新 keyRouting 快照；设置页挂载时的 refresh 正好做到这一点。
+    const sync = await mount(React.createElement(SettingsView))
+    await settle()
+    if (!sync.text().includes('1.8775')) throw new Error('设置页没有显示选中账号的余额')
+    sync.unmount()
+    // 重新挂载以读取上一步 publish 的余额快照；固定账号 acc-2 的余额应为 1.8775。
+    currentProjection = {
+      next: { provider: 'agentrouter', model: 'deepseek-v4.1-flash' },
+      lastUsed: null,
+    }
+    balanceView.root.render(composerBalanceElement())
+    await settle()
+    const text = balanceView.text()
+    if (!text.includes('余额 $1.8775')) throw new Error(`模型选择器左侧 = ${text}`)
+  })
+} finally {
+  balanceView.unmount()
+  stateForFetch = FULL_STATE
+  rpcCalls.length = 0
+}
 
 console.log(failures.length === 0 ? '\n全部通过' : `\n失败 ${failures.length} 项：\n- ${failures.join('\n- ')}`)
 process.exit(failures.length === 0 ? 0 : 1)

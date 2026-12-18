@@ -15,7 +15,7 @@ const home = await mkdtemp(join(tmpdir(), 'agentrouter-smoke-'))
 process.env.DSH_HOME = home
 
 const { AgentRouterService } = await import('../lib/service.js')
-const { normalizeConfig } = await import('../lib/config.js')
+const { normalizeBaseUrl, normalizeConfig } = await import('../lib/config.js')
 const { createRouteHandler, ROUTE_PREFIX } = await import('../lib/routes.js')
 
 /** 内存版凭据服务，接口与 dsh-credentials 对齐到本插件用到的部分。 */
@@ -114,6 +114,14 @@ console.log('\n[1] 配置归一化')
   check('旧版按小时的模型目录刷新间隔换算为分钟', modelMinutesLegacy.modelRefreshMinutes === 120, modelMinutesLegacy.modelRefreshMinutes)
   const modelMinutesPreferred = normalizeConfig({ modelRefreshHours: 2, modelRefreshMinutes: 45 })
   check('模型目录刷新新字段优先于旧字段', modelMinutesPreferred.modelRefreshMinutes === 45, modelMinutesPreferred.modelRefreshMinutes)
+  const baseSaved = normalizeConfig({ baseUrl: '  https://example.com/agentrouter/  ' })
+  check('站点地址配置可归一化并保留子路径', baseSaved.baseUrl === 'https://example.com/agentrouter', baseSaved.baseUrl)
+  const baseBad = normalizeConfig({ baseUrl: 'ftp://example.com' })
+  check('非法站点地址配置回落官方域名', baseBad.baseUrl === 'https://agentrouter.org', baseBad.baseUrl)
+  check('站点地址拒绝查询串与账号密码', normalizeBaseUrl('https://example.com/?x=1') === undefined
+    && normalizeBaseUrl('https://user:pass@example.com') === undefined
+    && normalizeBaseUrl('https://example.com/#x') === undefined)
+  check('站点地址允许 http 本地地址', normalizeBaseUrl('http://127.0.0.1:8123/') === 'http://127.0.0.1:8123')
 }
 
 // ── 2. 服务启动：目录 + 供应商 + 转发 ────────────────────────────
@@ -129,6 +137,9 @@ const profile = providers.registrations.get('agentrouter')
 check('profile.baseURL 指向回环转发', /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]+\/v1$/.test(profile.baseURL), profile.baseURL)
 check('profile.api 是 openai-completions', profile.api === 'openai-completions', profile.api)
 check('profile 不写死模型 Key 引用', !Object.hasOwn(profile, 'apiKeyEnv'), profile.apiKeyEnv)
+check('profile 带占位 authorization 让 pi-ai 鉴权断言放行', typeof profile.headers?.authorization === 'string'
+  && profile.headers.authorization.startsWith('Bearer ')
+  && !profile.headers.authorization.includes('sk-'), profile.headers)
 check('profile.models 与站点目录同数量', profile.models.length === service.pricing.length, profile.models.length)
 check('profile 默认上下文窗口 1M', profile.defaultContextWindow === 1000000 && profile.models.every(model => model.contextWindow === 1000000), { defaultContextWindow: profile.defaultContextWindow, first: profile.models[0]?.contextWindow })
 check('模型 id 与站点一致', profile.models.map(m => m.id).sort().join() === service.pricing.map(m => m.id).sort().join())
@@ -275,6 +286,9 @@ console.log('\n[8] RPC 路由')
   r = await call('nonexistent')
   check('未知方法返回错误', r.body.ok === false && /未知方法/.test(r.body.error), r.body)
 
+  r = await call('reorderAccounts', { ids: [] })
+  check('reorderAccounts 路由可用', r.body.ok === true, r.body)
+
   r = await fetch(`${origin}${ROUTE_PREFIX}/health`)
   check('health 路由可用', r.status === 200)
 
@@ -418,6 +432,29 @@ console.log('\n[10] 转发重试')
     const proxy = await makeProxy(upstream)
     const wrong = await fetch(`http://127.0.0.1:${proxy.port}/deadbeef/v1/models`)
     check('secret 不对返回 404 且不打上游', wrong.status === 404 && upstream.hits.count === 0, `${wrong.status}/${upstream.hits.count}`)
+  await proxy.stop()
+  await upstream.close()
+}
+
+  // 10f：账号池取不到 Key → 不打上游，直接 400 指路配置入口。
+  {
+    const upstream = await startUpstream(() => ({ status: 200, body: { ok: true } }))
+    const proxy = new LoopbackProxy({
+      baseUrl: upstream.baseUrl,
+      userAgent: 'test-client/1.0',
+      getApiKey: async () => undefined,
+      retries: 5,
+      retryBaseMs: 5,
+      retryMaxDelayMs: 20,
+      logger: { info: () => {}, warn: () => {} },
+    })
+    await proxy.start()
+    const res = await callProxy(proxy)
+    const body = await res.json()
+    check('无 Key 时返回 400 不打上游', res.status === 400 && upstream.hits.count === 0, `${res.status}/${upstream.hits.count}`)
+    check('无 Key 错误码 NO_MODEL_KEY', body?.error?.code === 'NO_MODEL_KEY', body)
+    check('无 Key 错误信息指路设置页', /设置 → AgentRouter/.test(body?.error?.message ?? ''), body?.error?.message)
+    check('无 Key 请求不计进转发统计', proxy.stats.requests === 0, proxy.stats)
     await proxy.stop()
     await upstream.close()
   }
@@ -1243,11 +1280,118 @@ console.log('\n[11n] 模型 Key 取值策略')
   }
 }
 
+// ── 11o. 账号拖动排序 ────────────────────────────────────────────
+console.log('\n[11o] 账号拖动排序')
+{
+  const beforeIds = service.store.state.accounts.map(account => account.id)
+  const orderA = await service.addAccount({ username: 'order-a@example.com', password: 'p1' })
+  const orderB = await service.addAccount({ username: 'order-b@example.com', password: 'p2' })
+  const orderC = await service.addAccount({ username: 'order-c@example.com', password: 'p3' })
+  const activeBefore = service.store.state.activeAccountId
+  const orderedIds = [orderC.id, ...beforeIds, orderA.id, orderB.id]
+  service.roundRobinCursor = 1
+  const moved = await service.reorderAccounts({ ids: orderedIds })
+  check('reorderAccounts 返回新顺序', moved.ids.join() === orderedIds.join(), moved.ids)
+  check('账号数组按提交顺序重排并落盘', service.store.state.accounts.map(account => account.id).join() === orderedIds.join(), service.store.state.accounts.map(account => account.id))
+  const reorderedState = await service.state()
+  check('state().accounts 保持新顺序', reorderedState.accounts.map(account => account.id).join() === orderedIds.join(), reorderedState.accounts.map(account => account.id))
+  check('排序不改变当前账号', service.store.state.activeAccountId === activeBefore, service.store.state.activeAccountId)
+  check('排序后轮询从新顺序开头开始', service.roundRobinCursor === 0, service.roundRobinCursor)
+
+  let reorderDuplicate = false
+  try { await service.reorderAccounts({ ids: [orderC.id, ...orderedIds.slice(0, -1)] }) } catch { reorderDuplicate = true }
+  check('重复账号的顺序被拒绝', reorderDuplicate === true)
+  let reorderMissing = false
+  try { await service.reorderAccounts({ ids: ['acc-not-in-pool'] }) } catch { reorderMissing = true }
+  check('缺少账号的顺序被拒绝', reorderMissing === true)
+  let reorderBad = false
+  try { await service.reorderAccounts({ ids: 'not-an-array' }) } catch { reorderBad = true }
+  check('非数组顺序被拒绝', reorderBad === true)
+
+  const reloadedOrder = new AgentRouterService(ctx, normalizeConfig({}))
+  await reloadedOrder.store.load()
+  check('账号顺序持久化在状态文件里', reloadedOrder.store.state.accounts.map(account => account.id).join() === orderedIds.join(), reloadedOrder.store.state.accounts.map(account => account.id))
+
+  await service.reorderAccounts({ ids: [...beforeIds, orderA.id, orderB.id, orderC.id] })
+  await service.clearAccount({ id: orderA.id })
+  await service.clearAccount({ id: orderB.id })
+  await service.clearAccount({ id: orderC.id })
+}
+
+// ── 11p. 可修改站点地址 ──────────────────────────────────────────
+console.log('\n[11p] 站点地址')
+let customSiteServer
+{
+  const { createServer } = await import('node:http')
+  customSiteServer = createServer((req, res) => {
+    const path = req.url ?? ''
+    if (path === '/sub/api/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ success: true, data: { version: 'site-two', quota_per_unit: 2000000 } }))
+      return
+    }
+    if (path === '/sub/api/pricing') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        success: true,
+        data: [{ model_name: 'site-two-model', model_ratio: 1.5, completion_ratio: 2 }],
+      }))
+      return
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' })
+    res.end('{}')
+  })
+  await new Promise(resolve => customSiteServer.listen(0, '127.0.0.1', resolve))
+  const origin = `http://127.0.0.1:${customSiteServer.address().port}`
+
+  let badScheme = false
+  try { await service.saveSettings({ baseUrl: 'ftp://example.com' }) } catch (error) { badScheme = /http\(s\)/.test(String(error?.message)) }
+  check('非 http(s) 站点地址被拒绝', badScheme === true)
+  let badQuery = false
+  try { await service.saveSettings({ baseUrl: `${origin}/sub/?x=1` }) } catch { badQuery = true }
+  check('带查询参数的站点地址被拒绝', badQuery === true)
+  check('被拒绝的地址不会改动配置', service.config.baseUrl === 'https://agentrouter.org', service.config.baseUrl)
+
+  // 制造旧站点的会话/看板缓存，验证切站后这些内容会被清掉。
+  service.sessions.set('stale-session', { cookie: 'stale=1', userId: 1, accessToken: '', at: Date.now() })
+  service.modelStatus = { stale: true }
+  service.store.state.modelStatus = { stale: true }
+  service.lastModelKeyAccountId = 'stale-account'
+  service.roundRobinCursor = 1
+
+  const switched = await service.saveSettings({ baseUrl: `${origin}/sub/` })
+  check('保存站点地址返回归一化后的地址', switched.settings.baseUrl === `${origin}/sub`, switched.settings.baseUrl)
+  check('保存站点地址返回 siteChanged 与空 warnings', switched.siteChanged === true && Array.isArray(switched.siteWarnings) && switched.siteWarnings.length === 0, switched)
+  check('切换站点后 config.baseUrl 更新', service.config.baseUrl === `${origin}/sub`, service.config.baseUrl)
+  check('切换站点清掉旧会话与模型状态缓存', service.sessions.size === 0
+    && service.modelStatus === undefined
+    && service.store.state.modelStatus === null
+    && service.lastModelKeyAccountId === undefined
+    && service.roundRobinCursor === 0)
+  check('切换站点后重新读取站点状态', service.status?.version === 'site-two' && service.status?.quotaPerUnit === 2000000, service.status)
+  check('切换站点后模型目录来自新站点', service.pricing.length === 1 && service.pricing[0].id === 'site-two-model', service.pricing)
+  const siteState = await service.state()
+  check('state 反映新站点与模型', siteState.site.baseUrl === `${origin}/sub`
+    && siteState.site.version === 'site-two'
+    && siteState.models.length === 1
+    && siteState.models[0].id === 'site-two-model', { site: siteState.site, models: siteState.models })
+  check('切换站点后回环转发指向新地址', service.proxy?.baseUrl === `${origin}/sub`, service.proxy?.baseUrl)
+  check('切换站点后供应商 profile 使用新模型', providers.registrations.get('agentrouter')?.models?.[0]?.id === 'site-two-model', providers.registrations.get('agentrouter')?.models)
+
+  const reloadedSite = new AgentRouterService(ctx, normalizeConfig({}))
+  await reloadedSite.store.load()
+  reloadedSite.applySavedSettings()
+  check('站点地址持久化并在重启时生效', reloadedSite.config.baseUrl === `${origin}/sub`
+    && reloadedSite.effectiveSettings().baseUrl === `${origin}/sub`, reloadedSite.config.baseUrl)
+  await reloadedSite.stop()
+}
+
 // ── 12. 关闭 ──────────────────────────────────────────────────────
 console.log('\n[12] 停止')
 await service.stop()
 check('供应商注册已撤销', providers.registrations.size === 0, providers.registrations.size)
 check('转发端点已关闭', service.proxy === undefined)
+if (customSiteServer !== undefined) await new Promise(resolve => customSiteServer.close(resolve))
 
 console.log(failures.length === 0 ? '\n全部通过' : `\n失败 ${failures.length} 项：${failures.join(' / ')}`)
 process.exit(failures.length === 0 ? 0 : 1)

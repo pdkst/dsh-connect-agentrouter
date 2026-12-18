@@ -470,6 +470,23 @@ window.__ModuleLoader__.load({
       },
       // 账号池：一个账号一张卡，窄面板下也能自然换行。
       pool: { display: 'flex', flexDirection: 'column', gap: 10 },
+      dragHandle: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        flex: 'none',
+        width: 22,
+        height: 22,
+        padding: 0,
+        borderRadius: 5,
+        border: '1px solid transparent',
+        background: 'transparent',
+        color: 'var(--dsw-alias-label-secondary)',
+        cursor: 'grab',
+        fontSize: 15,
+        lineHeight: 1,
+        userSelect: 'none',
+      },
       accountCard: {
         display: 'flex',
         flexDirection: 'column',
@@ -901,6 +918,175 @@ window.__ModuleLoader__.load({
       return h('span', { style: MODEL_LABEL_WRAP }, delegated, square)
     }
 
+    // ── 模型选择器左侧的余额 ───────────────────────────────────
+    // `conversation.input.right` 是宿主放在模型选择器前面的 session 级列表槽位
+    // （见 dsh-client-ui-conversation 的 InputBar：right 菜单项之后才是 model）。
+    // 和 Trae/WorkBuddy 的积分读数一样，先读 Host 自己的 modelSelection 投影；
+    // 只有当前会话选择的 provider 就是本插件的 provider 时才渲染，别的模型下
+    // 不占位置、也不轮询余额。
+    const COMPOSER_BALANCE_SLOT = 'conversation.input.right'
+    const COMPOSER_BALANCE_TTL_MS = 60_000
+
+    const composerBalanceWatch = {
+      snapshot: null,
+      inFlight: null,
+      requestedAt: 0,
+      listeners: new Set(),
+    }
+
+    /** 投影里下一次实际会用到的 provider；`next` 优先于 `lastUsed`（与 Trae 的做法一致）。 */
+    function selectedProviderOf(projection) {
+      const provider = (projection?.next ?? projection?.lastUsed)?.provider
+      if (typeof provider !== 'string' || provider === '') return undefined
+      return provider.endsWith('-vision') ? provider.slice(0, -7) : provider
+    }
+
+    /**
+     * 从 Host state 里取展示需要的余额快照。
+     *
+     * 余额归属「下一次模型请求会用来取 Key 的账号」（`keyRouting.selectedAccountId`），
+     * 因此 fixed / round-robin 下不会拿错账号的余额；选不出 Key 时退回当前账号，
+     * 让面板仍能显示账号余额（此时 tooltip 会说明暂无可用模型 Key）。
+     */
+    function composerBalanceSnapshotOf(state) {
+      const accounts = Array.isArray(state?.accounts) ? state.accounts : []
+      const routing = state?.keyRouting ?? {}
+      const selectedId = typeof routing.selectedAccountId === 'string' && routing.selectedAccountId !== ''
+        ? routing.selectedAccountId
+        : (typeof state?.activeAccountId === 'string' ? state.activeAccountId : '')
+      const account = accounts.find(entry => entry?.id === selectedId)
+      return {
+        providerId: typeof state?.provider?.id === 'string' ? state.provider.id : '',
+        accountId: typeof account?.id === 'string' ? account.id : null,
+        username: typeof account?.username === 'string' ? account.username : '',
+        balance: account?.balance ?? null,
+        selectedByStrategy: typeof routing.selectedAccountId === 'string' && routing.selectedAccountId !== '',
+      }
+    }
+
+    /** 把新 state 派给所有正在显示的余额读数（也供设置页刷新后的 state 同步复用）。 */
+    function publishComposerBalance(state) {
+      const next = composerBalanceSnapshotOf(state)
+      composerBalanceWatch.snapshot = next
+      for (const listener of [...composerBalanceWatch.listeners]) listener(next)
+      return next
+    }
+
+    /** 拉一次 state 更新余额快照。只是读已缓存的 state，不额外请求站点。 */
+    function refreshComposerBalanceWatch(force = false) {
+      if (composerBalanceWatch.inFlight !== null) return
+      if (!force && Date.now() - composerBalanceWatch.requestedAt < COMPOSER_BALANCE_TTL_MS) return
+      composerBalanceWatch.requestedAt = Date.now()
+      composerBalanceWatch.inFlight = rpc('state')
+        .then((state) => { publishComposerBalance(state) })
+        .catch(() => { composerBalanceWatch.requestedAt = 0 })
+        .then(() => { composerBalanceWatch.inFlight = null })
+    }
+
+    /**
+     * 订阅共享余额快照。
+     *
+     * 第一次挂载可能还不知道配置里的 providerId，所以先用一次 state 了解它；
+     * 确认是当前 provider 后才每分钟读一次 state（仍只是本机 RPC）。
+     * 宿主不可用或 RPC 失败时保持静默，绝不因为一个读数影响输入区。
+     */
+    function useComposerBalanceWatch(provider) {
+      const [snapshot, setSnapshot] = useState(composerBalanceWatch.snapshot)
+      useEffect(() => {
+        if (provider === undefined) return undefined
+        const listener = (next) => setSnapshot(next)
+        composerBalanceWatch.listeners.add(listener)
+        setSnapshot(composerBalanceWatch.snapshot)
+        refreshComposerBalanceWatch()
+        let timer
+        if (composerBalanceWatch.snapshot?.providerId === provider) {
+          timer = setInterval(() => refreshComposerBalanceWatch(true), COMPOSER_BALANCE_TTL_MS)
+        }
+        return () => {
+          composerBalanceWatch.listeners.delete(listener)
+          if (timer !== undefined) clearInterval(timer)
+        }
+      }, [provider, snapshot?.providerId])
+      return snapshot
+    }
+
+    /**
+     * 输入区模型选择器左侧的余额读数。
+     *
+     * 不自动访问站点：显示 state 里已有的余额，点击时才 refreshBalance（可能触发
+     * 一次登录，也就是当天的签到）。没有账号/余额读不到时显示 `余额 —`，但仍在
+     * 选中 AgentRouter 模型时占位，用户一眼能看出是哪个账号的余额。
+     */
+    function ComposerBalanceGate(props) {
+      const { useProjection } = props
+      const projection = typeof useProjection === 'function' ? useProjection('modelSelection') : undefined
+      const provider = selectedProviderOf(projection)
+      const watch = useComposerBalanceWatch(provider)
+      const [refreshing, setRefreshing] = useState(false)
+      const [failed, setFailed] = useState(false)
+      const mounted = useRef(true)
+      useEffect(() => () => { mounted.current = false }, [])
+      const accountId = typeof watch?.accountId === 'string' ? watch.accountId : ''
+      const matches = provider !== undefined && watch !== null && watch.providerId === provider
+      const onRefresh = useCallback(async () => {
+        if (!matches || accountId === '' || refreshing) return
+        setRefreshing(true)
+        setFailed(false)
+        try {
+          const result = await rpc('refreshBalance', { accountId })
+          if (result?.state !== undefined && result.state !== null) publishComposerBalance(result.state)
+          else refreshComposerBalanceWatch(true)
+        } catch {
+          if (mounted.current) setFailed(true)
+        } finally {
+          if (mounted.current) setRefreshing(false)
+        }
+      }, [matches, accountId, refreshing])
+
+      if (!matches) return null
+
+      const balance = watch.balance
+      const unknown = balance === null || balance === undefined || balance.unknown === true
+        || typeof balance.balance !== 'number'
+      const parts = ['AgentRouter 余额']
+      if (watch.username !== '') parts.push(`账号 ${watch.username}`)
+      else parts.push('还没有配置账号')
+      if (unknown) parts.push('站点未返回余额')
+      else if (typeof balance.at === 'string' && balance.at !== '') parts.push(`更新于 ${relativeTime(balance.at)}`)
+      if (!watch.selectedByStrategy) parts.push('当前账号暂无可用模型 Key')
+      parts.push(accountId === '' ? '在设置 → AgentRouter 添加账号后可刷新' : failed ? '刷新失败，点击重试' : '点击刷新余额')
+      const title = parts.join(' · ')
+      const label = `余额 ${formatBalance(balance)}`
+
+      return h('button', {
+        type: 'button',
+        'data-agentrouter-balance': '',
+        'aria-label': `${title}${refreshing ? '（正在刷新）' : ''}`,
+        'aria-busy': refreshing ? 'true' : undefined,
+        title,
+        disabled: accountId === '' || refreshing,
+        onClick: () => { void onRefresh() },
+        style: {
+          appearance: 'none',
+          display: 'inline-flex',
+          alignItems: 'center',
+          alignSelf: 'stretch',
+          padding: '2px 6px',
+          border: 0,
+          borderRadius: 6,
+          background: 'transparent',
+          color: 'var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary))',
+          font: 'inherit',
+          fontSize: 12,
+          lineHeight: '18px',
+          whiteSpace: 'nowrap',
+          fontVariantNumeric: 'tabular-nums',
+          cursor: accountId === '' || refreshing ? 'default' : 'pointer',
+          opacity: refreshing ? 0.55 : 1,
+        },
+      }, label)
+    }
+
     // ── 插件详情页：指向设置页 ─────────────────────────────────
     /**
      * `plugins.bundle.config` 的 page 视图。
@@ -937,6 +1123,9 @@ window.__ModuleLoader__.load({
       const [confirmClearKey, setConfirmClearKey] = useState('')
       const [showModels, setShowModels] = useState(false)
       const [showAdvanced, setShowAdvanced] = useState(false)
+      const [siteDraft, setSiteDraft] = useState('')
+      const [draggedAccountId, setDraggedAccountId] = useState('')
+      const [dropTarget, setDropTarget] = useState(null)
       const [minutes, setMinutes] = useState('3')
       const [modelMinutes, setModelMinutes] = useState('300')
       const [userAgent, setUserAgent] = useState('')
@@ -958,6 +1147,7 @@ window.__ModuleLoader__.load({
           const next = await rpc('state')
           if (!mounted.current) return
           setState(next)
+          publishComposerBalance(next)
           setLoadError('')
           if (!hydrated.current) {
             hydrated.current = true
@@ -967,6 +1157,7 @@ window.__ModuleLoader__.load({
             setCustomUserAgent(String(next?.settings?.customUserAgent ?? next?.provider?.customUserAgent ?? ''))
             setReasoningEffort(String(next?.settings?.reasoningEffort ?? ''))
             setContextWindow(String(next?.settings?.contextWindow ?? CONTEXT_WINDOW_FALLBACK))
+            setSiteDraft(String(next?.settings?.baseUrl ?? next?.site?.baseUrl ?? ''))
           }
         } catch (error) {
           if (!mounted.current) return
@@ -1094,7 +1285,10 @@ window.__ModuleLoader__.load({
           if (mounted.current) setBalanceRefreshing(true)
           try {
             const result = await rpc('refreshBalance', { all: true })
-            if (!cancelled && mounted.current && result?.state) setState(result.state)
+            if (!cancelled && mounted.current && result?.state) {
+              setState(result.state)
+              publishComposerBalance(result.state)
+            }
           } catch {
             // 静默：自动刷新失败不打断用户正在做的事，卡片上的「最近结果」会体现。
           } finally {
@@ -1304,6 +1498,22 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // 站点地址独立保存：切换地址会清空旧站点的登录会话并重建模型供应商，
+      // 所以不和下面的「保存设置」表单混在一起，避免保存刷新间隔时误触发。
+      const onSaveSiteAddress = () => run('siteBaseUrl', async () => {
+        const baseUrl = siteDraft.trim()
+        if (baseUrl === '') throw new Error('请填写站点地址')
+        const result = await rpc('saveSettings', { baseUrl })
+        const saved = result?.settings?.baseUrl
+        if (typeof saved === 'string' && saved !== '') setSiteDraft(saved)
+        return result
+      }, (result) => {
+        const warnings = Array.isArray(result?.siteWarnings) ? result.siteWarnings : []
+        return warnings.length === 0
+          ? '站点地址已保存，站点状态与模型目录已按新地址重新读取'
+          : `站点地址已保存，但新站点有内容暂未读到：${warnings.join('；')}`
+      })
+
       const onSaveSettings = () => run('settings', async () => {
         const result = await rpc('saveSettings', {
           balanceRefreshMinutes: Number(minutes),
@@ -1408,6 +1618,83 @@ window.__ModuleLoader__.load({
       const modalKeyNeedsCredentials = accountModal !== null && accountModal.mode === 'add'
         && (modalUsername.trim() === '' || modalPassword === '')
 
+      // ── 账号拖动 / 键盘排序 ─────────────────────────────────
+      const onReorderAccounts = (ids) => run('accountOrder',
+        () => rpc('reorderAccounts', { ids }),
+        '账号顺序已保存')
+
+      const onMoveAccountBy = (accountId, delta) => {
+        if (busy !== '') return
+        const ids = accounts.map(account => account.id)
+        const from = ids.indexOf(accountId)
+        const to = from + delta
+        if (from < 0 || to < 0 || to >= ids.length) return
+        const [moved] = ids.splice(from, 1)
+        ids.splice(to, 0, moved)
+        setDropTarget(null)
+        void onReorderAccounts(ids)
+      }
+
+      const onAccountDragStart = (event, account) => {
+        if (busy !== '' || accounts.length < 2) {
+          event.preventDefault()
+          return
+        }
+        setDraggedAccountId(account.id)
+        setDropTarget(null)
+        const transfer = event.dataTransfer
+        if (transfer !== undefined && transfer !== null) {
+          try {
+            transfer.effectAllowed = 'move'
+            transfer.setData?.('text/plain', account.id)
+            const card = event.currentTarget.closest?.('[data-account-id]')
+            if (card !== null && card !== undefined) transfer.setDragImage?.(card, 20, 20)
+          } catch {
+            // jsdom / 老浏览器不一定实现 DataTransfer 的写入，拖动状态仍由 React state 驱动。
+          }
+        }
+      }
+
+      const onAccountDragOver = (event, account) => {
+        if (draggedAccountId === '' || busy !== '' || draggedAccountId === account.id) return
+        event.preventDefault()
+        if (event.dataTransfer !== undefined && event.dataTransfer !== null) {
+          try { event.dataTransfer.dropEffect = 'move' } catch {}
+        }
+        const rect = event.currentTarget.getBoundingClientRect()
+        const after = event.clientY > rect.top + rect.height / 2
+        setDropTarget(prev => prev !== null && prev.id === account.id && prev.after === after
+          ? prev
+          : { id: account.id, after })
+      }
+
+      const onAccountDrop = (event, account) => {
+        if (draggedAccountId === '' || busy !== '') return
+        event.preventDefault()
+        const rect = event.currentTarget.getBoundingClientRect()
+        const after = dropTarget !== null && dropTarget.id === account.id
+          ? dropTarget.after
+          : event.clientY > rect.top + rect.height / 2
+        const sourceId = draggedAccountId
+        setDraggedAccountId('')
+        setDropTarget(null)
+        if (sourceId === account.id) return
+        const ids = accounts.map(entry => entry.id)
+        const from = ids.indexOf(sourceId)
+        const target = ids.indexOf(account.id)
+        if (from < 0 || target < 0) return
+        ids.splice(from, 1)
+        const insertAt = ids.indexOf(account.id) + (after ? 1 : 0)
+        ids.splice(insertAt, 0, sourceId)
+        if (ids.join('\0') === accounts.map(entry => entry.id).join('\0')) return
+        void onReorderAccounts(ids)
+      }
+
+      const onAccountDragEnd = () => {
+        setDraggedAccountId('')
+        setDropTarget(null)
+      }
+
       return h('div', { style: S.root },
         notice !== '' ? h(Notice, null, notice) : null,
         actionError !== '' ? h(Notice, { tone: 'error' }, actionError) : null,
@@ -1461,6 +1748,38 @@ window.__ModuleLoader__.load({
               '账号密码只用来登录站点，模型 Key 才是调用模型用的凭据。两者插件都会存进 DSH 的凭据库；每次登录成功后，模型 Key 也会自动确认一遍是否仍然可用。'))
           : null,
 
+        // ── 站点地址 ───────────────────────────────────────────
+        h('div', { style: S.section },
+          h('div', { style: S.sectionHead },
+            h('span', { style: S.sectionTitle }, '站点'),
+            h(Badge, null, '所有账号共用')),
+          h('div', { style: { ...S.row, alignItems: 'flex-end' } },
+            h('label', { style: { ...S.label, flex: '1 1 360px' } }, '站点地址',
+              h('input', {
+                style: S.input,
+                type: 'url',
+                value: siteDraft,
+                spellCheck: false,
+                autoComplete: 'off',
+                placeholder: 'https://agentrouter.org',
+                disabled: busy !== '',
+                onChange: (event) => setSiteDraft(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter' && busy === '' && siteDraft.trim() !== state.site.baseUrl) {
+                    event.preventDefault()
+                    void onSaveSiteAddress()
+                  }
+                },
+              })),
+            h(ActionButton, {
+              onClick: onSaveSiteAddress,
+              busy: busy === 'siteBaseUrl',
+              disabled: busy !== '' || siteDraft.trim() === '' || siteDraft.trim() === state.site.baseUrl,
+              title: siteDraft.trim() === state.site.baseUrl ? '地址没有修改' : undefined,
+            }, '保存站点地址')),
+          h('p', { style: S.sectionHint },
+            '签到、自动获取模型 Key、刷新余额和模型请求都会走这个地址。通常填 https://agentrouter.org（可带部署子路径，不能带查询参数或 # 片段）。修改并保存后会清空旧站点的登录会话和模型状态缓存，并按新地址重新读取站点信息与模型目录；账号密码和模型 Key 保留。')),
+
         // ── 账号池 ─────────────────────────────────────────────
         h('div', { style: S.section },
           h('div', { style: S.sectionHead },
@@ -1486,7 +1805,7 @@ window.__ModuleLoader__.load({
                 disabled: busy !== '',
               }, '添加账号'))),
           h('p', { style: S.sectionHint },
-            '每个账号一份独立的用户名密码和模型 Key，存在 DSH 的凭据库里。当前账号只决定读谁的模型状态；模型调用的 Key 由上面的取值方式决定。「自动签到（仅此账号）」按账号单独开关：只有勾选的账号才会每天自动登录领额度；未勾选的仍可手动签到。'),
+            '每个账号一份独立的用户名密码和模型 Key，存在 DSH 的凭据库里。当前账号决定签到与模型状态读谁，取值方式为「手动（当前账号）」时也用它取模型 Key（在上方「模型 Key 取值」里切换）。「自动签到（仅此账号）」按账号单独开关：只有勾选的账号才会每天自动登录领额度；未勾选的仍可手动签到。'),
           h('div', { style: { ...S.keyBox, marginTop: 4 } },
             h('div', { style: S.keyHead },
               h('span', { style: S.keyTitle }, '模型 Key 取值'),
@@ -1519,13 +1838,25 @@ window.__ModuleLoader__.load({
                     : null,
                   accounts.map(account => h('option', { key: account.id, value: account.id },
                     `${account.username}${account.apiKey !== null && account.apiKey !== undefined ? '' : '（未配置 Key）'}`))))
-                : null),
+                : savedKeyStrategy === 'manual'
+                  ? h('label', { style: { ...S.label, flex: '1 1 220px' } }, '当前账号（手动取值用它）',
+                    h('select', {
+                      style: S.input,
+                      value: activeAccount?.id ?? '',
+                      disabled: busy !== '' || accounts.length === 0,
+                      onChange: (event) => { void onSetActive(event.target.value) },
+                    },
+                    accounts.length === 0 ? h('option', { value: '' }, '账号池是空的') : null,
+                    activeAccount === undefined ? h('option', { value: '' }, '未设置当前账号') : null,
+                    accounts.map(account => h('option', { key: account.id, value: account.id },
+                      `${account.username}${account.apiKey !== null && account.apiKey !== undefined ? '' : '（未配置 Key）'}`))))
+                  : null),
             h('p', { style: S.sectionHint },
               keyStrategy === 'round-robin'
                 ? `每次模型请求按账号池顺序使用下一把有 Key 的 Key（当前 ${keyEligible.length} 个可用）；同一次请求的重试沿用同一把。不会改变「当前账号」，重启后从账号池顺序重新开始。`
                 : keyStrategy === 'fixed'
                   ? '始终使用固定账号的模型 Key，不受「当前账号」影响。这个账号被删除时会自动回退为手动（当前账号）。'
-                  : '每次模型请求使用「当前账号」的模型 Key。要换 Key 时，点账号卡片的「设为当前」；已经发出的请求不受影响。'),
+                  : '每次模型请求使用「当前账号」的模型 Key。在右边直接切换当前账号，或点账号卡片的「设为当前」；已经发出的请求不受影响。'),
             keyStrategy === 'round-robin'
               ? h('p', { style: S.sectionHint },
                 `参与轮询：${keyEligible.length === 0 ? '暂无有 Key 的账号' : keyEligible.map(entry => entry.username).join(' → ')}`)
@@ -1538,8 +1869,47 @@ window.__ModuleLoader__.load({
             ? h(Notice, null, '账号池是空的。点「添加账号」后，插件才能自动签到、取模型 Key。')
             : h('div', { style: S.pool }, accounts.map(account => {
               const keySaved = account.apiKey !== null && account.apiKey !== undefined
-              return h('div', { key: account.id, style: S.accountCard },
+              const dragging = draggedAccountId === account.id
+              const drop = dropTarget !== null && dropTarget.id === account.id && !dragging ? dropTarget : null
+              return h('div', {
+                key: account.id,
+                'data-account-id': account.id,
+                'data-drop-position': drop === null ? undefined : drop.after ? 'after' : 'before',
+                style: {
+                  ...S.accountCard,
+                  opacity: dragging ? 0.5 : 1,
+                  borderColor: drop === null ? 'var(--dsw-alias-border-l1)' : 'var(--dsw-alias-brand-primary)',
+                  boxShadow: drop === null
+                    ? undefined
+                    : drop.after
+                      ? 'inset 0 -3px 0 0 var(--dsw-alias-brand-primary)'
+                      : 'inset 0 3px 0 0 var(--dsw-alias-brand-primary)',
+                },
+                onDragOver: event => onAccountDragOver(event, account),
+                onDrop: event => onAccountDrop(event, account),
+              },
                 h('div', { style: S.accountHead },
+                  h('button', {
+                    type: 'button',
+                    style: S.dragHandle,
+                    draggable: accounts.length > 1 && busy === '',
+                    disabled: accounts.length < 2 || busy !== '',
+                    'aria-label': `拖动排序：${account.username}；聚焦后可按上下方向键移动`,
+                    title: accounts.length < 2
+                      ? '至少两个账号后才能调整顺序'
+                      : '拖动调整账号顺序；聚焦后按 ↑/↓ 也可移动',
+                    onDragStart: event => onAccountDragStart(event, account),
+                    onDragEnd: onAccountDragEnd,
+                    onKeyDown: (event) => {
+                      if (event.key === 'ArrowUp') {
+                        event.preventDefault()
+                        onMoveAccountBy(account.id, -1)
+                      } else if (event.key === 'ArrowDown') {
+                        event.preventDefault()
+                        onMoveAccountBy(account.id, 1)
+                      }
+                    },
+                  }, '⋮⋮'),
                   h('span', { style: S.accountName }, account.username),
                   account.active ? h(Badge, { tone: 'ok' }, '当前账号') : null,
                   account.enabled === false ? h(Badge, null, '不自动签到') : null,
@@ -1604,6 +1974,10 @@ window.__ModuleLoader__.load({
                     : h(ActionButton, { onClick: () => setConfirmDelete(account.id) }, '删除'))
               )
             })),
+          accounts.length > 1
+            ? h('p', { style: S.sectionHint },
+              '拖动账号卡片左侧的 ⋮⋮ 手柄调整顺序；聚焦手柄后也可按 ↑/↓ 移动。轮询取值会按账号池的新顺序执行。')
+            : null,
           state.schedule?.enabled === false
             ? h(Notice, null,
               h('div', null,
@@ -1619,7 +1993,7 @@ window.__ModuleLoader__.load({
             `打开本页时，余额每 ${balanceMinutes} 分钟自动刷新一次${balanceRefreshing ? '（正在刷新…）' : ''}；离开本页就停。刷新节奏在下面「模型请求与刷新」里改。`)),
 
         // ── 供应商 ─────────────────────────────────────────────
-        h('div', { style: S.section },
+        h('div', { style: S.section, 'data-section': 'provider-status' },
           h('div', { style: S.sectionHead },
             h('span', { style: S.sectionTitle }, '模型供应商与状态'),
             providerOk
@@ -1655,42 +2029,6 @@ window.__ModuleLoader__.load({
                 h('div', { style: { marginTop: 4 } },
                   '若一直失败，请查看 DSH 日志里以 [agentrouter] 开头的行。')))
             : null,
-          h('div', { style: S.row },
-            h(ActionButton, { onClick: () => setShowAdvanced(v => !v) },
-              showAdvanced ? '收起高级信息' : '高级信息')),
-          showAdvanced
-            ? h('table', { style: S.table },
-              h('tbody', null,
-                h('tr', null,
-                  h('td', { style: S.th }, '供应商 ID'),
-                  h('td', { style: S.td }, h('code', { style: S.mono }, state.provider.id))),
-                h('tr', null,
-                  h('td', { style: S.th }, '连接方式'),
-                  h('td', { style: S.td }, '本机回环转发（只监听 127.0.0.1）')),
-                h('tr', null,
-                  h('td', { style: S.th }, '请求地址'),
-                  h('td', { style: S.td },
-                    state.provider.baseURL !== null
-                      ? h('code', { style: S.mono }, state.provider.baseURL)
-                      : h('span', { style: S.heroSub }, '转发端点未启动（供应商未注册）'))),
-                h('tr', null,
-                  h('td', { style: S.th }, '请求 User-Agent'),
-                  h('td', { style: S.td },
-                    state.provider.userAgent !== null && state.provider.userAgent !== undefined
-                      ? h('code', { style: S.mono }, state.provider.userAgent)
-                      : h('span', { style: S.heroSub }, '透传 DSH 自身 User-Agent'))),
-                h('tr', null,
-                  h('td', { style: S.th }, '失败自动重试'),
-                  h('td', { style: S.td },
-                    `最多 ${state.provider.retry.retries} 次（共 ${state.provider.retry.attempts} 次尝试）；`,
-                    `间隔从 ${state.provider.retry.baseMs}ms 起翻倍，上限 ${state.provider.retry.maxDelayMs}ms`)),
-                h('tr', null,
-                  h('td', { style: S.th }, '转发统计'),
-                  h('td', { style: S.td },
-                    state.provider.stats === null
-                      ? '转发端点未启动'
-                      : `请求 ${state.provider.stats.requests} 次 · 触发重试 ${state.provider.stats.retries} 次 · 重试后仍失败 ${state.provider.stats.exhausted} 次`))))
-            : null,
           h(Notice, null,
             h('div', null,
               h('div', null,
@@ -1721,7 +2059,7 @@ window.__ModuleLoader__.load({
                     h('td', { style: S.td }, h('code', { style: S.mono }, model.id)),
                     h('td', { style: S.td }, String(model.ratio)),
                     h('td', { style: S.td }, String(model.completionRatio)))))))
-            : null),
+            : null,
 
           h('p', { style: S.sectionHint },
             '数据来自站点「模型状态」页（近 ',
@@ -1805,7 +2143,7 @@ window.__ModuleLoader__.load({
                 ` · 每 ${state.modelStatusRefresh?.intervalMinutes ?? 5} 分钟自动刷新`,
                 state.modelStatusRefresh?.nextAt
                   ? ` · 下次 ${formatTime(state.modelStatusRefresh.nextAt, state.timeZone)}`
-                  : '')),
+                  : ''))),
 
         // ── 历史 ───────────────────────────────────────────────
         h('div', { style: S.section },
@@ -1944,7 +2282,7 @@ window.__ModuleLoader__.load({
           h('p', { style: { ...S.sectionHint, margin: 0 } },
             '窗口越大，DSH 自动压缩历史越晚：默认 1M tokens，按 DSH 默认策略约到 80 万 tokens 才触发压缩；调小会更早压缩。这里只调整 DSH 的上下文预算，不会改变模型真实能力——请按模型实际支持的上下文长度选择，填得过高时请求可能被站点拒绝。保存后立即更新模型供应商的窗口，已打开的会话也会按新窗口重新计算压缩阈值。'),
           h('p', { style: S.sectionHint },
-            '余额只在本设置页打开时刷新：进入本页立刻刷一次，之后按下面的间隔重复；离开本页就停，不在页面时不发请求。'),
+            '余额在本设置页打开时自动刷新：进入本页立刻刷一次，之后按下面的间隔重复；离开本页就停，不自动请求站点。输入区选中 AgentRouter 模型时，模型选择器左侧的余额也可以点一下单独刷新。'),
           h('div', { style: S.row },
             h('label', { style: S.label }, '余额刷新间隔（分钟，1–1440）',
               h('input', {
@@ -1993,9 +2331,13 @@ window.__ModuleLoader__.load({
           h('p', { style: { ...S.sectionHint, margin: 0 } },
             '暂停自动签到不影响手动签到；停用模型供应商后插件只做签到，已经拿到的模型 Key 不受影响。')),
 
-        // 只读信息
-        h('div', { style: S.section },
-          h('div', { style: S.sectionTitle }, '当前配置'),
+        // 只读信息：基础配置与高级诊断合并到同一张表里。
+        h('div', { style: S.section, 'data-section': 'current-config' },
+          h('div', { style: S.sectionHead },
+            h('span', { style: S.sectionTitle }, '当前配置'),
+            h('div', { style: { marginLeft: 'auto' } },
+              h(ActionButton, { onClick: () => setShowAdvanced(v => !v) },
+                showAdvanced ? '收起高级信息' : '高级信息'))),
           h('table', { style: S.table },
             h('tbody', null,
               h('tr', null,
@@ -2012,13 +2354,51 @@ window.__ModuleLoader__.load({
                 h('td', { style: S.td }, h('code', { style: S.mono }, state.autoTokenName ?? 'dsh-connect-agentrouter'))),
               h('tr', null,
                 h('td', { style: S.th }, '账号数'),
-                h('td', { style: S.td }, String(Array.isArray(state.accounts) ? state.accounts.length : 0)))))),
-
-        // ── 站点信息 ───────────────────────────────────────────
-        h('div', { style: { ...S.summary, fontSize: 11 } },
-          h('span', null, `站点 ${state.site.baseUrl}`),
-          state.site.version !== '' ? h('span', null, `· 版本 ${state.site.version}`) : null,
-          h('span', null, `· 余额按 ${state.site.quotaPerUnit} quota = 1 美元换算`)),
+                h('td', { style: S.td }, String(Array.isArray(state.accounts) ? state.accounts.length : 0))),
+              state.site.version !== ''
+                ? h('tr', null,
+                  h('td', { style: S.th }, '站点版本'),
+                  h('td', { style: S.td }, state.site.version))
+                : null,
+              h('tr', null,
+                h('td', { style: S.th }, '余额换算'),
+                h('td', { style: S.td }, `余额按 ${state.site.quotaPerUnit} quota = 1 美元换算`)),
+              showAdvanced
+                ? h('tr', null,
+                  h('td', { style: S.th }, '连接方式'),
+                  h('td', { style: S.td }, '本机回环转发（只监听 127.0.0.1）'))
+                : null,
+              showAdvanced
+                ? h('tr', null,
+                  h('td', { style: S.th }, '请求地址'),
+                  h('td', { style: S.td },
+                    state.provider.baseURL !== null
+                      ? h('code', { style: S.mono }, state.provider.baseURL)
+                      : h('span', { style: S.heroSub }, '转发端点未启动（供应商未注册）')))
+                : null,
+              showAdvanced
+                ? h('tr', null,
+                  h('td', { style: S.th }, '请求 User-Agent'),
+                  h('td', { style: S.td },
+                    state.provider.userAgent !== null && state.provider.userAgent !== undefined
+                      ? h('code', { style: S.mono }, state.provider.userAgent)
+                      : h('span', { style: S.heroSub }, '透传 DSH 自身 User-Agent')))
+                : null,
+              showAdvanced
+                ? h('tr', null,
+                  h('td', { style: S.th }, '失败自动重试'),
+                  h('td', { style: S.td },
+                    `最多 ${state.provider.retry.retries} 次（共 ${state.provider.retry.attempts} 次尝试）；`,
+                    `间隔从 ${state.provider.retry.baseMs}ms 起翻倍，上限 ${state.provider.retry.maxDelayMs}ms`))
+                : null,
+              showAdvanced
+                ? h('tr', null,
+                  h('td', { style: S.th }, '转发统计'),
+                  h('td', { style: S.td },
+                    state.provider.stats === null
+                      ? '转发端点未启动'
+                      : `请求 ${state.provider.stats.requests} 次 · 触发重试 ${state.provider.stats.retries} 次 · 重试后仍失败 ${state.provider.stats.exhausted} 次`))
+                : null))),
 
         accountModal !== null
           ? h('div', {
@@ -2183,7 +2563,13 @@ window.__ModuleLoader__.load({
         let alive = true
         const load = () => {
           rpc('state')
-            .then((next) => { if (alive) { setState(next); setFailed(false) } })
+            .then((next) => {
+              if (alive) {
+                setState(next)
+                publishComposerBalance(next)
+                setFailed(false)
+              }
+            })
             .catch(() => { if (alive) setFailed(true) })
         }
         load()
@@ -2258,6 +2644,15 @@ window.__ModuleLoader__.load({
             renderPreviousLabel: (ownerProps) => renderPreviousModelLabel(ctx.slots, ownerProps),
           }),
         }, ModelHeartbeatLabel))
+
+        // 模型选择器左侧的余额：只在当前会话选中 AgentRouter 模型时显示。
+        // 这是一个 session 级 list slot；order 排在其它连接器的积分读数之后，
+        // 紧挨模型选择器。
+        ctx.slots.inject(COMPOSER_BALANCE_SLOT, () => ctx.slots.register({
+          name: COMPOSER_BALANCE_SLOT,
+          id: 'dsh-connect-agentrouter-composer-balance',
+          order: 10,
+        }, ComposerBalanceGate))
       },
     }
   },
