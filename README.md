@@ -1,3 +1,5 @@
+**English** | [简体中文](README.zh.md)
+
 # AgentRouter Connector (`dsh-connect-agentrouter`)
 
 Bring [AgentRouter](https://agentrouter.org) into DeepSeek Harness: **daily credit from the login grant**, **automatic model key acquisition**, and **its models registered as a DSH LLM provider**. The settings page also shows the site's **model status** dashboard (availability, latency, per-bucket heartbeats). Failed model requests are retried up to 5 times so occasional upstream hiccups never reach your conversation.

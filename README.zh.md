@@ -1,3 +1,5 @@
+[English](README.md) | **简体中文**
+
 # AgentRouter 连接器（`dsh-connect-agentrouter`）
 
 把 [AgentRouter](https://agentrouter.org) 接进 DeepSeek Harness：**登录领取每日免费额度**、**自动获取模型 Key**，并把它的模型注册成 DSH 的 LLM 供应商；设置页里还能看站点「模型状态」看板（可用率、延迟、逐格心跳）。模型请求失败还会自动重试 5 次，不把偶发故障甩给你。
