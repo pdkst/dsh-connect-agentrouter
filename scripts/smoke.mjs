@@ -102,6 +102,18 @@ console.log('\n[1] 配置归一化')
   check('直连预设没有转发 UA', uaDirect.userAgent === 'deepseek-harness' && uaDirect.proxyUserAgent === '', uaDirect)
   const uaBad = normalizeConfig({ userAgent: 'not-a-preset', reasoningEffort: 'extreme' })
   check('非法 UA / 思考等级回落默认', uaBad.userAgent === 'claude-code' && uaBad.reasoningEffort === '', uaBad)
+  const contextDefaults = normalizeConfig({})
+  check('上下文窗口默认 1M', contextDefaults.defaultContextWindow === 1000000, contextDefaults.defaultContextWindow)
+  const contextSaved = normalizeConfig({ defaultContextWindow: 512000 })
+  check('可配置上下文窗口', contextSaved.defaultContextWindow === 512000, contextSaved.defaultContextWindow)
+  const contextBad = normalizeConfig({ defaultContextWindow: 50000 })
+  check('过小上下文窗口回落默认 1M', contextBad.defaultContextWindow === 1000000, contextBad.defaultContextWindow)
+  const modelMinutesDefault = normalizeConfig({})
+  check('模型目录刷新默认 300 分钟', modelMinutesDefault.modelRefreshMinutes === 300, modelMinutesDefault.modelRefreshMinutes)
+  const modelMinutesLegacy = normalizeConfig({ modelRefreshHours: 2 })
+  check('旧版按小时的模型目录刷新间隔换算为分钟', modelMinutesLegacy.modelRefreshMinutes === 120, modelMinutesLegacy.modelRefreshMinutes)
+  const modelMinutesPreferred = normalizeConfig({ modelRefreshHours: 2, modelRefreshMinutes: 45 })
+  check('模型目录刷新新字段优先于旧字段', modelMinutesPreferred.modelRefreshMinutes === 45, modelMinutesPreferred.modelRefreshMinutes)
 }
 
 // ── 2. 服务启动：目录 + 供应商 + 转发 ────────────────────────────
@@ -116,8 +128,9 @@ check('供应商已注册', providers.registrations.has('agentrouter'))
 const profile = providers.registrations.get('agentrouter')
 check('profile.baseURL 指向回环转发', /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]+\/v1$/.test(profile.baseURL), profile.baseURL)
 check('profile.api 是 openai-completions', profile.api === 'openai-completions', profile.api)
-check('profile.apiKeyEnv 与配置一致', profile.apiKeyEnv === 'AGENTROUTER_API_KEY', profile.apiKeyEnv)
+check('profile 不写死模型 Key 引用', !Object.hasOwn(profile, 'apiKeyEnv'), profile.apiKeyEnv)
 check('profile.models 与站点目录同数量', profile.models.length === service.pricing.length, profile.models.length)
+check('profile 默认上下文窗口 1M', profile.defaultContextWindow === 1000000 && profile.models.every(model => model.contextWindow === 1000000), { defaultContextWindow: profile.defaultContextWindow, first: profile.models[0]?.contextWindow })
 check('模型 id 与站点一致', profile.models.map(m => m.id).sort().join() === service.pricing.map(m => m.id).sort().join())
 check('模型都声明可选思考等级', profile.models.every(m => m.reasoningEfforts?.off === null && m.reasoningEfforts?.xhigh === 'xhigh'), profile.models[0]?.reasoningEfforts)
 check('未设默认时 profile 不带 reasoning', !Object.hasOwn(profile, 'reasoning'))
@@ -136,6 +149,8 @@ console.log('\n[3] 状态快照')
   check('模型状态下一轮排期在 5 分钟内', Number.isFinite(statusWaitMs) && statusWaitMs > 0 && statusWaitMs <= 5 * 60_000, state.modelStatusRefresh)
   check('state 给出 23 个 UA 预设及直连项', state.userAgentPresets?.length === 23 && state.userAgentPresets.some(item => item.id === 'deepseek-harness'), state.userAgentPresets)
   check('思考等级首项是不设置', state.reasoningEffortLevels?.[0] === '' && state.reasoningEffortLevels.includes('xhigh'), state.reasoningEffortLevels)
+  check('state 默认上下文窗口 1M', state.settings?.contextWindow === 1000000, state.settings)
+  check('state 给出上下文窗口选项', Array.isArray(state.contextWindowOptions) && [128000, 512000, 1000000].every(value => state.contextWindowOptions.includes(value)), state.contextWindowOptions)
 }
 
 // ── 4. 无账号时签到应给出可操作错误 ──────────────────────────────
@@ -594,6 +609,55 @@ console.log('\n[10] 转发重试')
     await proxy.stop()
     await upstream.close()
   }
+
+  // 10l：本机转发注入账号池 Key；UA 为 null 时透传客户端 UA，非 null 时覆盖。
+  {
+    const seen = []
+    const server = createServer((req, res) => {
+      seen.push(req.headers)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' } }] }))
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const baseUrl = `http://127.0.0.1:${server.address().port}`
+    const makeHeaderProxy = async (userAgent) => {
+      const proxy = new LoopbackProxy({
+        baseUrl,
+        userAgent,
+        getApiKey: async () => 'sk-from-account-pool',
+        retries: 0,
+        logger: { info: () => {}, warn: () => {} },
+      })
+      await proxy.start()
+      return proxy
+    }
+    const send = async (proxy, ua) => {
+      await fetch(`${proxy.baseURL}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': ua,
+          Authorization: 'Bearer sk-from-external-client',
+          'X-Forward-Test': 'yes',
+        },
+        body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: 'hi' }] }),
+      })
+    }
+
+    const passthrough = await makeHeaderProxy(null)
+    await send(passthrough, 'DSH-Client/9.9')
+    check('UA=null 时透传客户端 User-Agent', seen.at(-1)?.['user-agent'] === 'DSH-Client/9.9', seen.at(-1)?.['user-agent'])
+    check('转发层用账号池 Key 覆盖客户端 Authorization', seen.at(-1)?.authorization === 'Bearer sk-from-account-pool', seen.at(-1)?.authorization)
+    check('转发层保留普通请求头', seen.at(-1)?.['x-forward-test'] === 'yes', seen.at(-1)?.['x-forward-test'])
+    await passthrough.stop()
+
+    const rewrite = await makeHeaderProxy('Forced-UA/1.0')
+    await send(rewrite, 'DSH-Client/9.9')
+    check('非空 UA 预设覆盖客户端 User-Agent', seen.at(-1)?.['user-agent'] === 'Forced-UA/1.0', seen.at(-1)?.['user-agent'])
+    check('覆盖 UA 时仍注入账号池 Key', seen.at(-1)?.authorization === 'Bearer sk-from-account-pool', seen.at(-1)?.authorization)
+    await rewrite.stop()
+    await new Promise(resolve => server.close(resolve))
+  }
 }
 
 // ── 11. 自动获取模型 Key（假站点） ───────────────────────────────
@@ -915,14 +979,24 @@ console.log('\n[11] 自动获取模型 Key')
     // 11k：刷新节奏设置
     const defaults = (await service.state()).settings
     check('默认余额刷新 3 分钟', defaults.balanceRefreshMinutes === 3, defaults)
-    check('默认模型刷新 5 小时', defaults.modelRefreshHours === 5, defaults)
-    const savedSettings = await service.saveSettings({ balanceRefreshMinutes: 5, modelRefreshHours: 12 })
-    check('保存刷新节奏', savedSettings.settings.balanceRefreshMinutes === 5 && savedSettings.settings.modelRefreshHours === 12, savedSettings.settings)
-    check('设置写进状态文件', service.store.state.settings.balanceRefreshMinutes === 5 && service.store.state.settings.modelRefreshHours === 12, service.store.state.settings)
+    check('默认模型刷新 300 分钟', defaults.modelRefreshMinutes === 300, defaults)
+    check('默认上下文窗口 1M（设置）', defaults.contextWindow === 1000000, defaults)
+    const savedSettings = await service.saveSettings({ balanceRefreshMinutes: 5, modelRefreshMinutes: 12 })
+    check('保存刷新节奏', savedSettings.settings.balanceRefreshMinutes === 5 && savedSettings.settings.modelRefreshMinutes === 12, savedSettings.settings)
+    check('设置写进状态文件', service.store.state.settings.balanceRefreshMinutes === 5 && service.store.state.settings.modelRefreshMinutes === 12, service.store.state.settings)
     check('模型刷新定时器已重排', service.modelTimer !== undefined)
     let badSetting = false
     try { await service.saveSettings({ balanceRefreshMinutes: 0 }) } catch (error) { badSetting = /1–1440/.test(String(error?.message)) }
     check('非法刷新间隔被拒绝', badSetting === true)
+    let badContextWindow = false
+    try { await service.saveSettings({ contextWindow: 1000 }) } catch (error) { badContextWindow = /上下文窗口/.test(String(error?.message)) && /128000–10000000/.test(String(error?.message)) }
+    check('过小的上下文窗口被拒绝', badContextWindow === true)
+    let fractionalContextWindow = false
+    try { await service.saveSettings({ contextWindow: 512000.5 }) } catch (error) { fractionalContextWindow = /整数/.test(String(error?.message)) }
+    check('非整数上下文窗口被拒绝', fractionalContextWindow === true)
+    let hugeContextWindow = false
+    try { await service.saveSettings({ contextWindow: 10000001 }) } catch (error) { hugeContextWindow = /上下文窗口/.test(String(error?.message)) }
+    check('过大的上下文窗口被拒绝', hugeContextWindow === true)
     let emptySetting = false
     try { await service.saveSettings({}) } catch { emptySetting = true }
     check('空设置被拒绝', emptySetting === true)
@@ -935,6 +1009,15 @@ console.log('\n[11] 自动获取模型 Key')
     const tunedProfile = providers.registrations.get('agentrouter')
     check('profile 带上默认思考等级', tunedProfile?.reasoning === 'xhigh', tunedProfile?.reasoning)
     check('profile 的模型声明可选思考等级', tunedProfile?.models?.every(model => model.reasoningEfforts?.off === null && model.reasoningEfforts?.xhigh === 'xhigh'), tunedProfile?.models?.[0]?.reasoningEfforts)
+    const resizedSettings = await service.saveSettings({ contextWindow: 512000 })
+    check('保存上下文窗口', resizedSettings.settings.contextWindow === 512000, resizedSettings.settings)
+    check('上下文窗口写进状态文件', service.store.state.settings.contextWindow === 512000, service.store.state.settings)
+    const resizedProfile = providers.registrations.get('agentrouter')
+    check('保存后模型 profile 立即改用新窗口', resizedProfile?.defaultContextWindow === 512000 && resizedProfile?.models?.every(model => model.contextWindow === 512000), { defaultContextWindow: resizedProfile?.defaultContextWindow, first: resizedProfile?.models?.[0]?.contextWindow })
+    const reloaded = new AgentRouterService(ctx, normalizeConfig({}))
+    await reloaded.store.load()
+    reloaded.applySavedSettings()
+    check('重启后读取保存的上下文窗口', reloaded.config.defaultContextWindow === 512000 && reloaded.effectiveSettings().contextWindow === 512000, { config: reloaded.config.defaultContextWindow, settings: reloaded.effectiveSettings().contextWindow })
 
     let badUa = false
     try { await service.saveSettings({ userAgent: 'custom', customUserAgent: '   ' }) } catch (error) { badUa = /1–256/.test(String(error?.message)) }
@@ -951,19 +1034,20 @@ console.log('\n[11] 自动获取模型 Key')
 
     await service.saveSettings({ userAgent: 'deepseek-harness' })
     const directState = await service.state()
-    check('DeepSeek Harness 预设走直连', directState.provider.mode === 'direct' && !/127\.0\.0\.1/.test(directState.provider.baseURL ?? '') && directState.provider.baseURL?.endsWith('/v1') === true, directState.provider)
-    check('直连预设使用 DSH 自身 UA（不再写死）', directState.provider.userAgent === null && directState.provider.userAgentPreset === 'deepseek-harness', directState.provider)
-    check('切到直连后关闭回环转发', service.proxy === undefined)
+    check('DeepSeek Harness 预设仍走回环转发', directState.provider.mode === 'proxy' && /^http:\/\/127\.0\.0\.1/.test(directState.provider.baseURL ?? ''), directState.provider)
+    check('DeepSeek Harness 预设透传 DSH 自身 UA', directState.provider.userAgent === null && directState.provider.userAgentPreset === 'deepseek-harness', directState.provider)
+    check('转发端点为直连预设透传 UA', service.proxy !== undefined && service.proxy.userAgent === null)
     await service.saveSettings({ userAgent: 'claude-code', reasoningEffort: '' })
     const restoredProfile = providers.registrations.get('agentrouter')
-    check('切回预设恢复回环转发与默认思考', service.proxy !== undefined && /^http:\/\/127\.0\.0\.1/.test(restoredProfile?.baseURL ?? '') && !Object.hasOwn(restoredProfile ?? {}, 'reasoning'), restoredProfile?.baseURL)
+    check('切回预设恢复本机 UA 与默认思考', service.proxy !== undefined && service.proxy.userAgent === 'claude-cli/2.0.1 (external, cli)' && !Object.hasOwn(restoredProfile ?? {}, 'reasoning'), restoredProfile?.baseURL)
 
-    await service.saveSettings({ balanceRefreshMinutes: 3, modelRefreshHours: 5 })
+    await service.saveSettings({ balanceRefreshMinutes: 3, modelRefreshMinutes: 300, contextWindow: 1000000 })
 
     const poolState = await service.state()
     check('state 带账号池', Array.isArray(poolState.accounts) && poolState.accounts.length === 2, poolState.accounts?.length)
     check('state 只标记一个当前账号', poolState.accounts.filter(account => account.active).length === 1)
     check('state 带模型下次刷新时间', typeof poolState.modelRefresh?.nextAt === 'string', poolState.modelRefresh)
+    check('state 的模型刷新间隔按分钟给出', poolState.modelRefresh?.minutes === 300, poolState.modelRefresh)
     check('账号卡带最新余额', poolState.accounts.find(account => account.id === added.id)?.balance?.balance === 7, poolState.accounts.find(account => account.id === added.id)?.balance)
 
     await service.clearAccount({ id: added.id })
@@ -996,6 +1080,7 @@ console.log('\n[11m] 旧版单账号状态迁移')
     apiKeySource: 'auto',
     apiKeyAt: '2026-12-15T03:40:05.593Z',
     models: { at: '2026-12-17T05:00:00.000Z', items: [{ id: 'm1' }] },
+    settings: { modelRefreshHours: 12 },
   }))
   credentials.records.set('dsh-connect-agentrouter/account', {
     kind: 'grant',
@@ -1017,6 +1102,7 @@ console.log('\n[11m] 旧版单账号状态迁移')
   check('旧日期搬迁到账号条目', migrated.accounts[0].lastSuccessDate === '2026-12-17', migrated.accounts[0].lastSuccessDate)
   check('旧 Key 来源等全局字段保留', migrated.apiKeySource === 'auto' && migrated.apiKeyAt === '2026-12-15T03:40:05.593Z')
   check('旧模型目录保留', migrated.models?.items?.[0]?.id === 'm1', migrated.models)
+  check('旧模型刷新小时设置升级为分钟', migrated.settings?.modelRefreshMinutes === 720 && migrated.settings?.modelRefreshHours === undefined, migrated.settings)
   check('迁移后不再有顶层旧字段', migrated.balance === undefined && migrated.history === undefined)
   const migratedId = migrated.accounts[0].id
   check('旧凭据记录已删除', credentials.records.has('dsh-connect-agentrouter/account') === false)
@@ -1027,6 +1113,134 @@ console.log('\n[11m] 旧版单账号状态迁移')
 
   credentials.records.delete(`dsh-connect-agentrouter/account-${migratedId}`)
   await legacyService.stop()
+}
+
+// ── 11n. 模型 Key 取值方式（manual / round-robin / fixed） ──────
+console.log('\n[11n] 模型 Key 取值策略')
+{
+  const one = await service.addAccount({ username: 'rr-one@example.com', password: 'p1' })
+  const two = await service.addAccount({ username: 'rr-two@example.com', password: 'p2' })
+  const three = await service.addAccount({ username: 'rr-three@example.com', password: 'p3' })
+  const keyOne = 'sk-one-1234567890abcdef'
+  const keyTwo = 'sk-two-1234567890abcdef'
+
+  let initial = await service.state()
+  check('未保存策略时默认 manual', initial.keyRouting?.strategy === 'manual', initial.keyRouting)
+  check('无 Key 时策略预览 selectedAccountId 为空', initial.keyRouting?.selectedAccountId === null && initial.keyRouting?.eligible?.length === 0, initial.keyRouting)
+  const noKeyProbe = await service.testSiteConfig({ userAgent: 'custom', customUserAgent: 'DraftUA/1.0' })
+  check('无 Key 时测试站点返回 NO_KEY', noKeyProbe.ok === false && noKeyProbe.code === 'NO_KEY' && noKeyProbe.accountId === null, noKeyProbe)
+  check('无 Key 的测试不保存草稿 UA', service.effectiveSettings().userAgent === initial.settings.userAgent, service.effectiveSettings().userAgent)
+
+  // 旧全局引用不再作为账号 Key 的回退来源。
+  await credentials.set(service.config.apiKeyRef, 'sk-legacy-global-only-123456')
+  const legacyRead = await service.readApiKey(one.id)
+  check('readApiKey 不回退读取全局 apiKeyRef', legacyRead === undefined, legacyRead)
+  await credentials.unset(service.config.apiKeyRef)
+
+  await service.saveApiKey({ accountId: one.id, apiKey: keyOne })
+  await service.saveApiKey({ accountId: two.id, apiKey: keyTwo })
+  await service.saveSettings({ keyStrategy: 'manual', keyAccountId: '' })
+  await service.setActiveAccount({ id: one.id })
+
+  const manualState = await service.state()
+  check('manual 使用当前账号', manualState.keyRouting.strategy === 'manual' && manualState.keyRouting.selectedAccountId === one.id, manualState.keyRouting)
+  check('manual 的 Key 预览来自当前账号', manualState.apiKey?.accountId === one.id && manualState.apiKey?.preview === 'sk-one-…cdef', manualState.apiKey)
+  const manualPicked = await service.selectModelKey({ advance: true })
+  check('manual readModel 路径取当前账号 Key', manualPicked?.accountId === one.id && manualPicked?.apiKey === keyOne, manualPicked)
+  await service.setActiveAccount({ id: two.id })
+  const manualSwitched = await service.selectModelKey({ advance: false })
+  check('手动切换当前账号后 Key 跟着变', manualSwitched?.accountId === two.id && manualSwitched?.apiKey === keyTwo, manualSwitched)
+
+  let unknownStrategy = false
+  try { await service.saveSettings({ keyStrategy: 'random' }) } catch (error) { unknownStrategy = /未知的模型 Key 取值方式/.test(String(error?.message)) }
+  check('未知 Key 策略被拒绝', unknownStrategy === true)
+  let fixedWithoutAccount = false
+  try { await service.saveSettings({ keyStrategy: 'fixed', keyAccountId: '' }) } catch (error) { fixedWithoutAccount = /固定取值需要先选择一个账号/.test(String(error?.message)) }
+  check('固定取值未选账号被拒绝', fixedWithoutAccount === true)
+  let fixedMissing = false
+  try { await service.saveSettings({ keyStrategy: 'fixed', keyAccountId: 'acc-missing' }) } catch (error) { fixedMissing = /固定账号不存在/.test(String(error?.message)) }
+  check('固定账号不存在被拒绝', fixedMissing === true)
+
+  const fixedResult = await service.saveSettings({ keyStrategy: 'fixed', keyAccountId: one.id })
+  check('可保存 fixed 策略', fixedResult.settings.keyStrategy === 'fixed' && fixedResult.settings.keyAccountId === one.id, fixedResult.settings)
+  const fixedPicked = await service.selectModelKey({ advance: false })
+  check('fixed 始终取指定账号的 Key', fixedPicked?.accountId === one.id && fixedPicked?.apiKey === keyOne, fixedPicked)
+  await service.setActiveAccount({ id: two.id })
+  const fixedAfterActive = await service.selectModelKey({ advance: false })
+  check('fixed 不受当前账号变化影响', fixedAfterActive?.accountId === one.id && fixedAfterActive?.apiKey === keyOne, fixedAfterActive)
+  const reloadedPolicy = new AgentRouterService(ctx, normalizeConfig({}))
+  await reloadedPolicy.store.load()
+  check('fixed 策略持久化到状态文件', reloadedPolicy.keyRoutingSettings().strategy === 'fixed' && reloadedPolicy.keyRoutingSettings().fixedAccountId === one.id, reloadedPolicy.keyRoutingSettings())
+
+  const fixedToRr = await service.saveSettings({ keyStrategy: 'round-robin', keyAccountId: '' })
+  check('fixed 切回 round-robin 时清空 keyAccountId 不误报', fixedToRr.settings.keyStrategy === 'round-robin' && fixedToRr.settings.keyAccountId === '', fixedToRr.settings)
+  const rrPreviewInitial = await service.state()
+  check('round-robin 预览列出有 Key 的账号', rrPreviewInitial.keyRouting.eligible?.length === 2 && rrPreviewInitial.keyRouting.selectedAccountId === one.id, rrPreviewInitial.keyRouting)
+  const cursorBefore = service.roundRobinCursor
+  const rr1 = await service.selectModelKey({ advance: true })
+  const rr2 = await service.selectModelKey({ advance: true })
+  const rr3 = await service.selectModelKey({ advance: true })
+  check('round-robin 按账号池顺序轮换', rr1?.accountId === one.id && rr2?.accountId === two.id && rr3?.accountId === one.id, [rr1?.accountId, rr2?.accountId, rr3?.accountId])
+  const previewAfterRr = await service.state()
+  const cursorAfterPreview = service.roundRobinCursor
+  check('state() 预览不推进轮询游标', cursorAfterPreview === 1 && previewAfterRr.keyRouting.selectedAccountId === two.id, { preview: previewAfterRr.keyRouting, cursorBefore, cursorAfterPreview })
+  const previewAgain = await service.state()
+  check('重复 state() 预览选中同一账号', previewAgain.keyRouting.selectedAccountId === two.id && service.roundRobinCursor === cursorAfterPreview, previewAgain.keyRouting)
+  const rr4 = await service.selectModelKey({ advance: true })
+  check('预览之后轮询仍在原位置继续', rr4?.accountId === two.id, rr4?.accountId)
+
+  const probeCalls = []
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (input, init = {}) => {
+    probeCalls.push({ url: String(input), headers: init?.headers, method: init?.method })
+    return new Response(JSON.stringify({ data: [{ id: 'probe-model' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  try {
+    const beforeProbe = await service.state()
+    const draftProbe = await service.testSiteConfig({ userAgent: 'custom', customUserAgent: 'DraftUA/1.0' })
+    const afterProbe = await service.state()
+    check('测试站点放行成功并返回草稿 UA', draftProbe.ok === true && draftProbe.userAgent === 'DraftUA/1.0', draftProbe)
+    check('测试站点放行用策略选中的账号 Key', draftProbe.accountId === one.id && probeCalls[0]?.headers?.Authorization === `Bearer ${keyOne}`, probeCalls[0])
+    check('测试站点放行请求的是 /v1/models', /\/v1\/models$/.test(probeCalls[0]?.url ?? ''), probeCalls[0]?.url)
+    check('测试站点放行携带草稿 UA', probeCalls[0]?.headers?.['User-Agent'] === 'DraftUA/1.0', probeCalls[0]?.headers)
+    check('测试站点放行不保存 UA 草稿', afterProbe.settings.userAgent === beforeProbe.settings.userAgent && afterProbe.settings.customUserAgent === beforeProbe.settings.customUserAgent, { before: beforeProbe.settings, after: afterProbe.settings })
+    check('测试站点放行不推进轮询游标', afterProbe.keyRouting.lastAccountId === beforeProbe.keyRouting.lastAccountId && afterProbe.keyRouting.selectedAccountId === beforeProbe.keyRouting.selectedAccountId, { before: beforeProbe.keyRouting, after: afterProbe.keyRouting })
+  } finally {
+    globalThis.fetch = realFetch
+  }
+
+  // 悬空 fixed：读路径按 manual 回落，但保存其它设置不能被卡死；显式固定时才要求账号有效。
+  service.store.state.settings.keyStrategy = 'fixed'
+  service.store.state.settings.keyAccountId = 'acc-gone'
+  const dangling = await service.state()
+  check('悬空 fixed 预览回落 manual 并给出 fallback 提示', dangling.keyRouting.strategy === 'manual' && dangling.keyRouting.fallback === 'fixed-account-missing', dangling.keyRouting)
+  let danglingOtherSave = false
+  try { await service.saveSettings({ userAgent: 'claude-code' }) } catch { danglingOtherSave = true }
+  check('固定账号悬空时保存其它设置不报错', danglingOtherSave === false)
+  await service.saveSettings({ keyStrategy: 'manual', keyAccountId: '' })
+
+  // 固定账号被删除：自动回落到 manual 并清掉 keyAccountId。
+  await service.saveSettings({ keyStrategy: 'fixed', keyAccountId: one.id })
+  await service.clearAccount({ id: one.id })
+  const afterClear = await service.state()
+  check('删除固定账号后回落 manual', afterClear.keyRouting.strategy === 'manual' && afterClear.keyRouting.fixedAccountId === null && afterClear.settings.keyStrategy === 'manual', afterClear.keyRouting)
+  check('删除固定账号后清掉 keyAccountId', afterClear.settings.keyAccountId === '' && !Object.hasOwn(service.store.state.settings, 'keyAccountId'), { effective: afterClear.settings.keyAccountId, stored: service.store.state.settings.keyAccountId })
+
+  // manual 的当前账号没有 Key 时，测试站点放行借用池里其它有 Key 的账号。
+  await service.setActiveAccount({ id: three.id })
+  const noKeyCurrent = await service.state()
+  check('manual 的当前账号无 Key 时预览无选中 Key', noKeyCurrent.keyRouting.selectedAccountId === null, noKeyCurrent.keyRouting)
+  const fallbackCalls = []
+  globalThis.fetch = async (input, init = {}) => {
+    fallbackCalls.push({ url: String(input), headers: init?.headers })
+    return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  try {
+    const borrowed = await service.testSiteConfig({})
+    check('无 Key 当前账号测试站点时借用池里其它有 Key 的账号', borrowed.ok === true && borrowed.accountId === two.id && fallbackCalls[0]?.headers?.Authorization === `Bearer ${keyTwo}`, { borrowed, call: fallbackCalls[0] })
+  } finally {
+    globalThis.fetch = realFetch
+  }
 }
 
 // ── 12. 关闭 ──────────────────────────────────────────────────────

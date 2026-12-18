@@ -1,13 +1,11 @@
 /**
- * AgentRouter 连接器面板（Client 半区）。
+ * AgentRouter 连接器（Client 半区）。
  *
  * 两个落点：
- * - `plugins.bundle.config`（keyed，key = 本包包名）——插件页。`view === 'summary'`
- *   渲染成一行摘要，挂在插件卡片上；`view === 'page'` 渲染成只读面板，展开插件
- *   详情页时出现（签到结论、账号与模型状态），并给「立即签到 / 刷新余额 /
- *   刷新模型状态」这些日常动作。
- * - `settings.section`（id = `agentrouter`）——DSH「设置」里的独立一页：所有配置
- *   都在这里（账号池管理、模型 Key、模型供应商、刷新节奏与开关）。
+ * - `plugins.bundle.config`（keyed，key = 本包包名）——插件详情页。`view === 'summary'`
+ *   渲染成一行摘要，挂在插件卡片上；`view === 'page'` 只剩一句指向设置页的指引。
+ * - `settings.section`（id = `agentrouter`）——DSH「设置」里的独立一页：账号池
+ *   （含模型 Key 与取值方式）、模型供应商与状态、签到历史、刷新节奏与开关都在这里。
  *
  * 数据走同源 fetch 调 Host 的 `/plugin/dsh-connect-agentrouter/rpc`：第三方
  * bundle 无法在运行时注册新的 Remote 方法，webServer 路由是官方给的插件自有
@@ -16,12 +14,12 @@
  * 样式只用 `--dsw-alias-*` 主题 token，跟随宿主明暗切换，不自带颜色常量。
  *
  * ── 交互取舍 ─────────────────────────────────────────────────
- * 1. **先说结论**：面板顶部一行大字回答「今天登录了吗 / 余额多少」，
- *    这是用户 90% 的来访目的；配置项都在「设置 → AgentRouter」里。
+ * 1. **结论在账号池里**：账号卡直接显示今日签到与余额，设置页不再重复一份
+ *    大字摘要；插件详情页只保留一句指向设置页的指引。
  * 2. **密码不回显**：Host 只返回用户名，不回传密码。要改密码就整组重填，
  *    避免「显示 ****」这种既泄露长度又没法确认的假象。
  * 3. **模型 Key 不用手贴**：登录成功后 Host 会复用/创建一个站点令牌并把
- *    key 写进凭据库，面板只显示掩码与来源；手动粘贴保留为兜底。
+ *    key 写进凭据库，设置页只显示掩码与来源；手动粘贴保留为兜底。
  * 4. **保存即验证**：保存账号后不自动登录（可能触发站点风控），但把
  *    「立即签到」按钮放在旁边一步可达——那一步同时把模型 Key 准备好。
  * 5. **错误可操作**：每种失败都给出下一步做什么（去站点设密码 / 检查网络 /
@@ -206,6 +204,36 @@ window.__ModuleLoader__.load({
       max: 'max（最高）',
     }
     const REASONING_EFFORT_FALLBACK_LEVELS = ['', ...Object.keys(REASONING_EFFORT_LABELS)]
+    /** 模型请求从账号池取 Key 的方式。 */
+    const KEY_STRATEGY_LABELS = {
+      manual: '手动（当前账号）',
+      'round-robin': '轮询（每次请求换账号）',
+      fixed: '固定账号',
+    }
+    // 设置页的上下文窗口兜底选项；正常情况下由 Host 的 state.contextWindowOptions 给出。
+    const CONTEXT_WINDOW_FALLBACK_OPTIONS = [128000, 200000, 256000, 512000, 1000000]
+    const CONTEXT_WINDOW_FALLBACK = 1000000
+    /**
+     * 把上下文窗口 token 数写成简短标签（如 128K、1M）。
+     * @param {unknown} value - token 数。
+     * @returns {string} 展示文本。
+     */
+    function contextWindowShort(value) {
+      const num = Number(value)
+      if (!Number.isFinite(num) || num <= 0) return '—'
+      if (num >= 1000000) return `${Number((num / 1000000).toFixed(2))}M`
+      return `${Math.round(num / 1000)}K`
+    }
+    /**
+     * 设置页下拉里带精确数字的选项文案。
+     * @param {unknown} value - token 数。
+     * @returns {string} 展示文本。
+     */
+    function contextWindowOptionLabel(value) {
+      const num = Number(value)
+      const exact = String(num).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+      return `${contextWindowShort(num)}（${exact} tokens）`
+    }
     /** 心跳/状态点颜色，全部走主题 token，跟随宿主明暗切换。 */
     const TIER_COLORS = {
       ok: 'var(--dsw-alias-state-success-primary)',
@@ -352,8 +380,10 @@ window.__ModuleLoader__.load({
         background: tone === 'primary'
           ? 'var(--dsw-alias-brand-primary)'
           : tone === 'danger' ? 'transparent' : 'var(--dsw-alias-bg-layer-2)',
+        // 主题里的 brand-primary 在暗色下是浅色，前景必须用配套的
+        // label-primary-foreground（暗色下是深色），写死 #fff 会和背景糊成一片。
         color: tone === 'primary'
-          ? '#fff'
+          ? 'var(--dsw-alias-label-primary-foreground)'
           : tone === 'danger' ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-primary)',
         opacity: 1,
       }),
@@ -554,11 +584,11 @@ window.__ModuleLoader__.load({
     }
 
     // ── 模型切换菜单的「最新心跳」 ───────────────────────────────
-    // 面板里的 72 格是历史；切换菜单的每行只放最后一格（最新状态），
-    // 选模型时不用先打开插件详情页。数据来自同一份 Host state 的
+    // 设置页「模型状态」里的 72 格是历史；切换菜单的每行只放最后一格（最新状态），
+    // 选模型时不用先打开设置页。数据来自同一份 Host state 的
     // modelStatus，不额外请求站点。
     //
-    // 菜单是宿主（ModelSelect）画的，Panel 的 state 到不了那里；每行
+    // 菜单是宿主（ModelSelect）画的，设置页的 state 到不了那里；每行
     // 的名字走 `conversation.input.model.label` 这个 single slot，所以
     // 只能登记进这个 slot。下面几段都在处理「宿主环境已经有人占了它」。
 
@@ -619,7 +649,7 @@ window.__ModuleLoader__.load({
 
     /**
      * 从 Host state 摘出菜单真正需要的最小快照：每个模型最近一次有效心跳
-     * （最后一格为灰时回退到前一个非灰状态，与面板里的文字保持一致）。
+     * （最后一格为灰时回退到前一个非灰状态，与设置页「模型状态」的文字保持一致）。
      * @param {any} state - `state` RPC 的返回。
      * @returns {{ providerId: string, timeZone: string | undefined, cells: any }} 快照。
      */
@@ -871,517 +901,25 @@ window.__ModuleLoader__.load({
       return h('span', { style: MODEL_LABEL_WRAP }, delegated, square)
     }
 
-    // ── 插件页：状态与日常动作 ─────────────────────────────────
+    // ── 插件详情页：指向设置页 ─────────────────────────────────
     /**
      * `plugins.bundle.config` 的 page 视图。
-     * 这里只回答「今天签到没有、余额多少、账号和模型状态怎么样」，并提供
-     * 立即签到 / 刷新余额 / 刷新模型状态这些日常动作。所有配置（账号池管理、
-     * 模型 Key、模型供应商、刷新节奏、开关）都在下面的 SettingsPage 里。
+     * 今日签到、模型 Key、模型状态、签到历史等状态与全部配置都移到了
+     * 「设置 → AgentRouter」；插件详情页只留一句指引。
      */
     function Panel() {
-      const [state, setState] = useState(null)
-      const [loadError, setLoadError] = useState('')
-      const [actionError, setActionError] = useState('')
-      const [notice, setNotice] = useState('')
-      const [busy, setBusy] = useState('')
-      const [showHistory, setShowHistory] = useState(false)
-      const [statusError, setStatusError] = useState('')
-      const [balanceRefreshing, setBalanceRefreshing] = useState(false)
-      const mounted = useRef(true)
-
-      useEffect(() => () => { mounted.current = false }, [])
-
-      const refresh = useCallback(async () => {
-        try {
-          const next = await rpc('state')
-          if (!mounted.current) return
-          setState(next)
-          setLoadError('')
-        } catch (error) {
-          if (!mounted.current) return
-          setLoadError(error instanceof Error ? error.message : String(error))
-        }
-      }, [])
-
-      useEffect(() => { refresh() }, []) // eslint-disable-line react-hooks/exhaustive-deps
-      /**
-       * 模型状态由 Host 每 5 分钟刷新一次；面板停在打开状态时也要把新结果读进来，
-       * 否则用户看到的还是打开页面那一刻的旧状态。30 秒轮询只在面板挂载期间运行。
-       */
-      useEffect(() => {
-        const timer = setInterval(() => { refresh() }, 30000)
-        return () => clearInterval(timer)
-      }, [refresh])
-
-      /**
-       * 统一包一层：清空旧提示、置 busy、成功后刷新。
-       * @param {string} key - 正在进行的动作标识。
-       * @param {() => Promise<any>} fn - 动作。
-       */
-      const run = useCallback(async (key, fn, successText) => {
-        setBusy(key)
-        setActionError('')
-        setNotice('')
-        try {
-          const result = await fn()
-          if (!mounted.current) return result
-          if (successText) setNotice(typeof successText === 'function' ? successText(result) : successText)
-          await refresh()
-          return result
-        } catch (error) {
-          if (mounted.current) setActionError(error instanceof Error ? error.message : String(error))
-          return undefined
-        } finally {
-          if (mounted.current) setBusy('')
-        }
-      }, [refresh])
-
-      /** 把一条签到结果打成一句人话，账号卡片的「最近结果」用。 */
-      const describeResult = (result) => {
-        if (result === null || result === undefined) return '还没有签到记录'
-        const when = typeof result.at === 'string' ? relativeTime(result.at) : ''
-        if (result.ok !== true) {
-          return `${when} 失败：${result.message || explainError(result) || '未知原因'}`.trim()
-        }
-        return `${when} ${result.message || '签到成功'}`.trim()
-      }
-
-      const onCheckInAccount = (account) => run(`checkIn:${account.id}`, () => rpc('checkInNow', {
-        accountId: account.id,
-      }), (result) => {
-        const attempt = result?.result
-        if (attempt?.ok === true) {
-          const base = attempt.message || '签到完成'
-          // 登录同时把模型 Key 准备好了：顺手告诉用户，省得他去令牌页找。
-          const key = attempt.apiKey
-          if (key?.ok === true && key.skipped !== true) return `${base}；${key.message}`
-          return base
-        }
-        throw new Error(attempt?.message || '签到没有成功，见下方说明')
-      })
-
-      const onRefreshAccount = (account) => run(`balance:${account.id}`, async () => {
-        const result = await rpc('refreshBalance', { accountId: account.id })
-        if (result?.ok === false) throw new Error(result.message || '刷新余额失败')
-        return result
-      }, (result) => `「${account.username}」余额已刷新：${formatBalance(result?.balance ?? null)}`)
-
-      const onCheckInAll = () => run('checkInAll', () => rpc('checkInAll'), (result) => {
-        const results = Array.isArray(result?.results) ? result.results : []
-        const failed = results.filter(entry => entry?.ok === false).length
-        return failed === 0
-          ? `已尝试 ${results.length} 个账号，都成功了`
-          : `已尝试 ${results.length} 个账号，其中 ${failed} 个失败，见卡片上的说明`
-      })
-
-      const onRefreshAll = () => run('balanceAll', async () => {
-        const result = await rpc('refreshBalance', { all: true })
-        const failed = (result?.results ?? []).filter(entry => entry?.ok === false).length
-        if (failed > 0) throw new Error(`有 ${failed} 个账号余额没能刷新，见卡片上的说明`)
-        return result
-      }, '所有账号的余额已刷新')
-
-      // 模型状态在面板底部，报错也写在区块里：放到顶部提示用户得先往下找才能对上。
-      const onRefreshModelStatus = async () => {
-        setBusy('modelStatus')
-        setStatusError('')
-        setNotice('')
-        try {
-          await rpc('refreshModelStatus')
-          if (mounted.current) await refresh()
-        } catch (error) {
-          if (mounted.current) setStatusError(error instanceof Error ? error.message : String(error))
-        } finally {
-          if (mounted.current) setBusy('')
-        }
-      }
-
-      // 余额自动刷新：只在这个面板挂载期间跑。
-      // 进入面板立刻刷一次（用户来这多半就是看余额），之后按设置里的间隔重复；
-      // 离开面板由 cleanup 停掉定时器，不在页面时不会再发刷新请求。
-      // 模型目录的后台定时刷新在 Host 侧（lib/service.js），与面板是否打开无关。
-      const balanceMinutes = Math.max(1, Number(state?.settings?.balanceRefreshMinutes) || 3)
-      const poolHasAccounts = Array.isArray(state?.accounts) && state.accounts.length > 0
-      useEffect(() => {
-        if (!poolHasAccounts) return undefined
-        let cancelled = false
-        const tick = async () => {
-          if (cancelled) return
-          if (mounted.current) setBalanceRefreshing(true)
-          try {
-            const result = await rpc('refreshBalance', { all: true })
-            if (!cancelled && mounted.current && result?.state) setState(result.state)
-          } catch {
-            // 静默：自动刷新失败不打断用户正在做的事，卡片上的「最近结果」会体现。
-          } finally {
-            if (!cancelled && mounted.current) setBalanceRefreshing(false)
-          }
-        }
-        void tick()
-        const timer = setInterval(tick, balanceMinutes * 60000)
-        return () => {
-          cancelled = true
-          clearInterval(timer)
-        }
-      }, [balanceMinutes, poolHasAccounts])
-
-      if (loadError !== '' && state === null) {
-        return h('div', { style: S.root },
-          h(Notice, { tone: 'error' },
-            h('div', null,
-              h('div', null, '读取插件状态失败：', loadError),
-              h('div', { style: { marginTop: 6 } },
-                '插件面板依赖 DSH 的 webServer 路由。如果你在桌面端看到这个错误，说明当前组合没有 HTTP 面板通道；签到与模型供应商仍然在后台工作。'),
-              h('div', { style: { marginTop: 8 } },
-                h(ActionButton, { onClick: refresh }, '重试')))))
-      }
-
-      if (state === null) {
-        return h('div', { style: S.root }, h('div', { style: S.heroSub }, '正在读取状态…'))
-      }
-
-      const last = state.lastResult
-      const accountSet = state.account !== null
-      const keySet = state.apiKey !== null
-      const providerOk = state.provider?.registered === true
-      const accounts = Array.isArray(state.accounts) ? state.accounts : []
-      // 「登录过」和「额度到账」分开判断：站点没返回 checked_in 时两者会不一致，
-      // 混用会让用户看到绿点却发现余额没涨。
-      const credited = state.creditedToday === true
-      const loggedIn = state.checkedInToday === true
-      const needsFirstRun = !accountSet || !keySet
-      const schedule = state.schedule ?? {}
-      // 模型状态：站点看板最近一次快照，没读过就是 null。
-      const modelStatus = state.modelStatus ?? null
-      const statusModels = Array.isArray(modelStatus?.models) ? modelStatus.models : []
-      const statusTiles = modelStatus?.tiles ?? null
-      const modelsUp = typeof statusTiles?.modelsUp === 'number' ? statusTiles.modelsUp : null
-      const modelsTotal = typeof statusTiles?.modelsTotal === 'number' ? statusTiles.modelsTotal : null
-      // 顶部徽标只用站点给的汇总数字；没给就不猜。
-      const statusOverall = modelsUp !== null && modelsTotal !== null && modelsTotal > 0
-        ? modelsUp === modelsTotal
-          ? { label: '全部可用', tone: 'ok' }
-          : modelsUp > 0
-            ? { label: `${modelsTotal - modelsUp} 个异常`, tone: 'warn' }
-            : { label: '全部不可用', tone: 'error' }
-        : null
-
-      // 三档结论，别让「已登录但未确认到账」冒充「已签到」。
-      const heroTitle = credited
-        // 站点把「今天签过」和「刚发放额度」混成一个标记，余额又常常读不到，
-        // 所以这里只断言「已签到」，不再替站点保证额度到账。
-        ? '今日已签到'
-        : loggedIn
-          ? '今日已登录，站点未确认签到'
-          : accountSet ? '今日尚未签到' : '尚未配置账号'
-      const heroSub = credited
-        ? `签到日期 ${state.lastSuccessDate}（${timeZoneLabel(state.timeZone)}）`
-        : loggedIn
-          ? '登录成功了，但站点没告诉我们额度是不是增加了。若余额连续两天不变，点「立即签到」再确认一次，或到站点看今日用量。'
-          : accountSet
-            ? `插件每 ${schedule.tickMinutes ?? 5} 分钟检查一次，今天没成功就自动登录；也可以现在手动签一次`
-            : '到「设置 → AgentRouter」添加 AgentRouter 账号后，插件每天自动签到'
-
       return h('div', { style: S.root },
-
-        // ── 结论行 ─────────────────────────────────────────────
-        h('div', { style: S.hero },
+        h(Notice, null,
           h('div', null,
-            h('div', { style: S.heroTitle },
-              h('span', { style: S.dot(credited, loggedIn && !credited) }),
-              heroTitle),
-            h('div', { style: S.heroSub }, heroSub)),
-          h('div', { style: S.balance },
-            formatBalance(state.balance),
-            h('div', { style: { ...S.heroSub, textAlign: 'right', fontSize: 11 } },
-              state.balance?.unknown === true
-                // 站点登录接口是脱敏值、/api/user/self 又被 WAF 拦，读不到就别装。
-                ? '站点未返回余额'
-                : state.balance ? `更新于 ${relativeTime(state.balance.at)}` : '尚无余额记录'))),
-
-        // ── 凭据服务缺失（致命）───────────────────────────────
-        // 这个状态下两个「保存」按钮点了必定失败，所以必须置顶说明，
-        // 而不是像原来那样藏在页面最底部的 11px 灰字里。
-        state.credentialAvailable === false
-          ? h(Notice, { tone: 'error' },
-            h('div', null,
-              h('div', null, '当前 DSH 组合没有凭据服务，插件无法保存账号与 API Key。'),
-              h('div', { style: { marginTop: 4 } },
-                '签到与模型供应商仍会在已配置的情况下工作，但在这个组合里没法完成配置。')))
-          : null,
-
-        // ── 首次配置引导 ───────────────────────────────────────
-        needsFirstRun
-          ? h(Notice, null,
-            h('div', null,
-              h('div', null, '还没有完成配置：账号池和模型 Key 都在「设置 → AgentRouter」里管理。'),
-              h('div', { style: { marginTop: 4 } },
-                '到设置里添加 AgentRouter 账号、获取模型 Key，再回来点「立即签到」。')))
-          : null,
-
-        // ── 上次结果 ───────────────────────────────────────────
-        notice !== '' ? h(Notice, null, notice) : null,
-        actionError !== '' ? h(Notice, { tone: 'error' }, actionError) : null,
-        // 刷新失败但页面有旧数据：不静默，否则用户看到的是过期状态。
-        state !== null && loadError !== ''
-          ? h(Notice, { tone: 'error' },
-            h('div', null,
-              h('div', null, `状态刷新失败：${loadError}`),
-              h('div', { style: { marginTop: 4 } }, '下面显示的可能不是最新数据。'),
-              h('div', { style: { marginTop: 8 } }, h(ActionButton, { onClick: refresh }, '重试'))))
-          : null,
-        last !== null && last !== undefined && last.ok !== true
-          ? h(Notice, { tone: 'error' },
-            h('div', null,
-              h('div', null, `上次尝试失败（${relativeTime(last.at)}）：${last.message || '未知原因'}`),
-              h('div', { style: { marginTop: 4 } }, explainError(last))))
-          : null,
-        // 登录成功但额度没确认到账：中性提示，不是错误。
-        last !== null && last !== undefined && last.ok === true && last.credited !== true
-          ? h(Notice, null,
-            h('div', null,
-              h('div', null, `上次登录（${relativeTime(last.at)}）：${last.message || '登录成功'}`),
-              h('div', { style: { marginTop: 4 } },
-                '站点这次没有确认额度是否到账。若余额和昨天一样，可能今天已经签过；明天插件会自动再试。')))
-          : null,
-        // 登录成功但模型 Key 没同步成功：单独提示，别混进「签到失败」里。
-        last !== null && last !== undefined && last.ok === true && last.apiKey?.ok === false
-          ? h(Notice, { tone: 'error' },
-            h('div', null,
-              h('div', null, `模型 Key 没能自动获取：${last.apiKey.message || '未知原因'}`),
-              h('div', { style: { marginTop: 4 } }, explainError(last.apiKey))))
-          : null,
-
-        // ── 账号池状态 ─────────────────────────────────────────
-        h('div', { style: S.section },
-          h('div', { style: S.sectionHead },
-            h('span', { style: S.sectionTitle }, '账号池'),
-            accounts.length === 0
-              ? h(Badge, null, '空')
-              : h(Badge, { tone: 'ok' }, `${accounts.length} 个账号`),
-            h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8 } },
-              h(ActionButton, {
-                tone: 'primary',
-                onClick: onCheckInAll,
-                busy: busy === 'checkInAll',
-                disabled: accounts.length === 0 || busy !== '',
-                title: accounts.length === 0 ? '先到设置里添加一个账号' : '只签到勾选了「自动签到（仅此账号）」的账号',
-              }, '全部签到'),
-              h(ActionButton, {
-                onClick: onRefreshAll,
-                busy: busy === 'balanceAll',
-                disabled: accounts.length === 0 || busy !== '',
-              }, '全部刷新余额'))),
-          h('p', { style: S.sectionHint },
-            '这里显示每个账号的签到与余额状态。账号的添加、编辑、删除、当前账号和「自动签到（仅此账号）」都在「设置 → AgentRouter」里管理。'),
-          h('p', { style: { ...S.sectionHint, margin: 0 } },
-            `面板打开时，余额每 ${balanceMinutes} 分钟自动刷新一次${balanceRefreshing ? '（正在刷新…）' : ''}；离开面板就停。刷新节奏和开关也在「设置 → AgentRouter」里改。`),
-          accounts.length === 0
-            ? h(Notice, null, '账号池是空的。到「设置 → AgentRouter」添加账号后，插件才能自动签到、取模型 Key。')
-            : h('div', { style: S.pool }, accounts.map(account => h('div', { key: account.id, style: S.accountCard },
-              h('div', { style: S.accountHead },
-                h('span', { style: S.accountName }, account.username),
-                account.active ? h(Badge, { tone: 'ok' }, '当前账号') : null,
-                account.enabled === false ? h(Badge, null, '不自动签到') : null,
-                h('span', { style: S.accountBalance }, formatBalance(account.balance))),
-              h('div', { style: S.accountMeta },
-                account.checkedInToday
-                  ? h(Badge, { tone: 'ok' }, '今日已签到')
-                  : h(Badge, account.lastResult?.ok === false ? 'warn' : null, '今日未签到'),
-                h('span', null, describeResult(account.lastResult)),
-                account.balance?.at ? h('span', null, `余额更新于 ${relativeTime(account.balance.at)}`) : null),
-              h('div', { style: S.row },
-                h(ActionButton, {
-                  onClick: () => onCheckInAccount(account),
-                  busy: busy === `checkIn:${account.id}`,
-                  disabled: busy !== '',
-                }, '立即签到'),
-                h(ActionButton, {
-                  onClick: () => onRefreshAccount(account),
-                  busy: busy === `balance:${account.id}`,
-                  disabled: busy !== '',
-                }, '刷新余额'))))),
-          state.schedule?.enabled === false
-            ? h(Notice, null,
-              h('div', null,
-                '自动签到已暂停（在「设置 → AgentRouter」里可以恢复）。插件不会每天自动登录，但这里的「立即签到」仍然可用。'))
-            : null),
-
-        // ── 模型 Key 状态 ─────────────────────────────────────
-        h('div', { style: S.section },
-          h('div', { style: S.sectionHead },
-            h('span', { style: S.sectionTitle }, '模型 Key'),
-            keySet
-              ? h(Badge, { tone: 'ok' },
-                `${state.apiKey.source === 'auto' ? '自动获取' : '手动填写'} ${state.apiKey.preview}`)
-              : h(Badge, null, '未配置')),
-          h('p', { style: { ...S.sectionHint, margin: 0 } },
-            keySet
-              ? '模型 Key 已配置。到「设置 → AgentRouter」里点这个账号的「编辑」，在弹窗里验证、更换或删除它。'
-              : '还没有模型 Key。到「设置 → AgentRouter」里打开账号的添加/编辑弹窗，自动获取一个或手动粘贴。')),
-
-        // ── 模型供应商状态 ────────────────────────────────────
-        h('div', { style: S.section },
-          h('div', { style: S.sectionHead },
-            h('span', { style: S.sectionTitle }, '模型供应商'),
-            providerOk
-              ? h(Badge, { tone: 'ok' }, `已注册为 ${state.provider.id}`)
-              : state.provider.enabled
-                ? h(Badge, { tone: 'warn' }, '注册失败')
-                : h(Badge, null, '已关闭')),
-          h('p', { style: { ...S.sectionHint, margin: 0 } },
-            providerOk
-              ? `已把 AgentRouter 接进 DSH 的模型选择，共 ${state.models.length} 个模型${state.modelsAt !== null ? `（同步于 ${relativeTime(state.modelsAt)}）` : ''}。模型列表、同步与高级信息在「设置 → AgentRouter」里。`
-              : state.provider.enabled
-                ? '供应商没能注册成功，模型选择器里不会出现 AgentRouter。到「设置 → AgentRouter」里把供应商关掉再打开可以重试注册，也可以看 DSH 日志里以 [agentrouter] 开头的行。'
-                : '供应商已关闭，插件只做每日签到。到「设置 → AgentRouter」里可以把它重新打开。'),
-          state.provider.enabled && !providerOk && state.provider.failure
-            ? h(Notice, { tone: 'error' },
-              h('div', null,
-                h('div', null, `注册失败原因：${state.provider.failure}`),
-                h('div', { style: { marginTop: 4 } },
-                  '若一直失败，请查看 DSH 日志里以 [agentrouter] 开头的行。')))
-            : null),
-
-        // ── 模型状态 ───────────────────────────────────────────
-        h('div', { style: S.section },
-          h('div', { style: S.sectionHead },
-            h('span', { style: S.sectionTitle }, '模型状态'),
-            statusOverall !== null
-              ? h(Badge, { tone: statusOverall.tone }, statusOverall.label)
-              : h(Badge, null, modelStatus === null ? '未获取' : '无汇总'),
-            h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8 } },
-              h(ActionButton, {
-                onClick: onRefreshModelStatus,
-                busy: busy === 'modelStatus',
-                disabled: busy !== '' || !accountSet,
-                title: accountSet ? undefined : '先到「设置 → AgentRouter」保存站点账号密码',
-              }, modelStatus === null ? '获取模型状态' : '刷新状态'))),
-          h('p', { style: S.sectionHint },
-            '数据来自站点「模型状态」页（近 ',
-            modelStatus?.windowHours ?? 24,
-            ' 小时）。每格是一次心跳：绿=可用，黄=异常，红=不可用，灰=无调用；鼠标停在格子上能看到具体时间。'),
-          modelStatus === null
-            ? h('p', { style: S.sectionHint },
-              accountSet
-                ? '还没读取过。点「获取模型状态」，插件会用账号登录站点读一次（登录即签到，不会重复发放额度）。'
-                : '到「设置 → AgentRouter」保存账号密码后即可读取站点模型状态。')
-            : (modelStatus.banner !== null && modelStatus.banner !== undefined && modelStatus.banner.text !== ''
-              ? h(Notice, {
-                tone: modelStatus.banner.level === 'warn'
-                  ? 'warn'
-                  : modelStatus.banner.level === 'bad' ? 'error' : undefined,
-              }, modelStatus.banner.text)
-              : null),
-          statusError !== ''
-            ? h(Notice, { tone: 'error' },
-              h('div', null,
-                h('div', null, `读取模型状态失败：${statusError}`),
-                h('div', { style: { marginTop: 4 } },
-                  '模型状态需要站点登录态。确认「设置 → AgentRouter」里保存的账号密码有效、站点能正常打开；若站点改版或临时故障，过一会儿再试。')))
-            : null,
-          modelStatus === null
-            ? null
-            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
-              statusTiles !== null
-                ? h('div', { style: S.tileRow },
-                  h('div', { style: S.tile },
-                    h('span', { style: S.tileValue }, formatPercent(statusTiles.successRate24h)),
-                    h('span', { style: S.tileLabel }, '近 24 小时可用率')),
-                  h('div', { style: S.tile },
-                    h('span', { style: S.tileValue },
-                      modelsUp !== null && modelsTotal !== null ? `${modelsUp} / ${modelsTotal}` : '—'),
-                    h('span', { style: S.tileLabel }, '可用模型')))
-                : null,
-              // 为什么不用表格：心跳条要 70 多格，六列表格在面板宽度下必然横向滚动，
-              // 而心跳正是最该一眼看到的列。改成每个模型一块：上面一行是名字/状态/指标，
-              // 下面一行是撑满宽度的整条心跳——不用滚就能看全。
-              statusModels.length === 0
-                ? h('p', { style: S.sectionHint }, '站点这次没有返回任何模型状态。')
-                : h('div', { style: { display: 'flex', flexDirection: 'column' } },
-                  statusModels.map(model => {
-                    const latest = latestHeartbeatOf(model, modelStatus.bucketSeconds ?? 1200)
-                    return h('div', { key: model.name, style: S.statusRow },
-                      h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 } },
-                        h('code', { style: S.mono }, model.name),
-                        h(Badge, { tone: MODEL_STATUS_TONES[model.status] },
-                          MODEL_STATUS_LABELS[model.status] ?? '未知'),
-                        latest !== null && latest.tier !== 'none'
-                          ? h('span', {
-                            style: { ...S.heroSub, fontSize: 11 },
-                            title: latest.at !== null
-                              ? `最近一次非灰心跳：${formatTime(new Date(latest.at).toISOString(), state.timeZone)}`
-                              : undefined,
-                          }, `最近有效心跳：${TIER_LABELS[latest.tier] ?? latest.tier}`)
-                          : null,
-                        Array.isArray(model.apis) && model.apis.length > 0
-                          ? h('span', { style: { ...S.heroSub, fontSize: 11, marginLeft: 'auto' } }, model.apis.join(' · '))
-                          : null),
-                      h('div', { style: { ...S.summary, fontSize: 12, fontVariantNumeric: 'tabular-nums' } },
-                        h('span', null, `可用率 ${formatPercent(model.successRate24h)}`),
-                        h('span', null, `首字延迟 P90 ${formatLatency(model.ttftP90Ms24h)}`),
-                        h('span', null, `平均延迟 ${formatLatency(model.avgLatencyMs)}`)),
-                      heartbeatBar(model, modelStatus.bucketSeconds ?? 1200, state.timeZone))
-                  })),
-              h('div', { style: { ...S.summary, fontSize: 11, gap: 12 } },
-                Object.keys(TIER_LABELS).map(tier => h('span', {
-                  key: tier,
-                  style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
-                },
-                h('span', { style: { ...S.heartbeatCell(tier), width: 8, height: 10 } }),
-                TIER_LABELS[tier]))),
-              h('div', { style: { ...S.summary, fontSize: 11 } },
-                `数据更新于 ${modelStatus.generatedAt !== null ? formatTime(modelStatus.generatedAt, state.timeZone) : '—'}`,
-                ` · 窗口 ${modelStatus.windowHours ?? 24}h`,
-                // 每格时长原来写在表格列头里，改成卡片式后挪到这里，避免读者不知道一格的粒度。
-                ` · 每格 ${Math.max(1, Math.round((modelStatus.bucketSeconds ?? 1200) / 60))} 分钟`,
-                typeof modelStatus.at === 'string' ? ` · 读取于 ${relativeTime(modelStatus.at)}` : '',
-                ` · 每 ${state.modelStatusRefresh?.intervalMinutes ?? 5} 分钟自动刷新`,
-                state.modelStatusRefresh?.nextAt
-                  ? ` · 下次 ${formatTime(state.modelStatusRefresh.nextAt, state.timeZone)}`
-                  : ''))),
-
-        // ── 历史 ───────────────────────────────────────────────
-        h('div', { style: S.section },
-          h('div', { style: S.sectionHead },
-            h('span', { style: S.sectionTitle }, '签到历史'),
-            h(Badge, null, state.history.length > HISTORY_LIMIT
-              ? `共 ${state.history.length} 条，显示最近 ${HISTORY_LIMIT} 条`
-              : `${state.history.length} 条`),
-            h('div', { style: { marginLeft: 'auto' } },
-              h(ActionButton, { onClick: () => setShowHistory(v => !v) },
-                showHistory ? '收起' : '展开'))),
-          showHistory
-            ? (state.history.length === 0
-              ? h('p', { style: S.sectionHint }, '还没有签到记录。')
-              : h('table', { style: S.table },
-                h('thead', null,
-                  h('tr', null,
-                    h('th', { style: S.th }, '时间'),
-                    h('th', { style: S.th }, '结果'),
-                    h('th', { style: S.th }, '说明'),
-                    h('th', { style: S.th }, '余额'))),
-                h('tbody', null,
-                  state.history.slice(0, HISTORY_LIMIT).map((entry, index) => h('tr', { key: `${entry.at}-${index}` },
-                    h('td', { style: S.td }, formatTime(entry.at, state.timeZone)),
-                    h('td', { style: S.td },
-                      entry.ok ? h(Badge, { tone: 'ok' }, '成功') : h(Badge, { tone: 'warn' }, '失败')),
-                    h('td', { style: S.td }, entry.message || '—'),
-                    h('td', { style: S.td }, typeof entry.balance === 'number' ? `$${entry.balance.toFixed(4)}` : '—'))))))
-            : null),
-
-        // ── 站点信息 ───────────────────────────────────────────
-        h('div', { style: { ...S.summary, fontSize: 11 } },
-          h('span', null, `站点 ${state.site.baseUrl}`),
-          state.site.version !== '' ? h('span', null, `· 版本 ${state.site.version}`) : null,
-          h('span', null, `· 余额按 ${state.site.quotaPerUnit} quota = 1 美元换算`)))
+            h('div', null, '今日签到、模型 Key、模型状态与签到历史已移到「设置 → AgentRouter」。'),
+            h('div', { style: { marginTop: 4 } }, '账号池、模型供应商和刷新节奏也在那里配置。'))))
     }
 
     // ── 设置页 ─────────────────────────────────────────────────
     /**
      * DSH「设置」里的独立一页（settings.section slot）。
-     * 这里是 AgentRouter 所有配置的唯一入口：账号池管理、模型 Key、
-     * 模型供应商、刷新节奏和开关。插件页只留状态与日常动作。
+     * 这里是 AgentRouter 的完整入口：账号池与模型 Key 取值方式、
+     * 模型供应商与状态、签到历史、刷新节奏和开关。插件详情页只留指引。
      */
     function SettingsPage() {
       const [state, setState] = useState(null)
@@ -1400,11 +938,16 @@ window.__ModuleLoader__.load({
       const [showModels, setShowModels] = useState(false)
       const [showAdvanced, setShowAdvanced] = useState(false)
       const [minutes, setMinutes] = useState('3')
-      const [hours, setHours] = useState('5')
+      const [modelMinutes, setModelMinutes] = useState('300')
       const [userAgent, setUserAgent] = useState('')
       const [customUserAgent, setCustomUserAgent] = useState('')
       const [reasoningEffort, setReasoningEffort] = useState('')
+      const [contextWindow, setContextWindow] = useState(String(CONTEXT_WINDOW_FALLBACK))
+      const [siteTestResult, setSiteTestResult] = useState(null)
       const [dirty, setDirty] = useState(false)
+      const [showHistory, setShowHistory] = useState(false)
+      const [statusError, setStatusError] = useState('')
+      const [balanceRefreshing, setBalanceRefreshing] = useState(false)
       const hydrated = useRef(false)
       const mounted = useRef(true)
 
@@ -1419,10 +962,11 @@ window.__ModuleLoader__.load({
           if (!hydrated.current) {
             hydrated.current = true
             setMinutes(String(next?.settings?.balanceRefreshMinutes ?? 3))
-            setHours(String(next?.settings?.modelRefreshHours ?? 5))
+            setModelMinutes(String(next?.settings?.modelRefreshMinutes ?? 300))
             setUserAgent(String(next?.settings?.userAgent ?? next?.provider?.userAgentPreset ?? 'claude-code'))
             setCustomUserAgent(String(next?.settings?.customUserAgent ?? next?.provider?.customUserAgent ?? ''))
             setReasoningEffort(String(next?.settings?.reasoningEffort ?? ''))
+            setContextWindow(String(next?.settings?.contextWindow ?? CONTEXT_WINDOW_FALLBACK))
           }
         } catch (error) {
           if (!mounted.current) return
@@ -1431,6 +975,15 @@ window.__ModuleLoader__.load({
       }, [])
 
       useEffect(() => { refresh() }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+      /**
+       * 模型状态由 Host 每 5 分钟刷新一次；设置页停在打开状态时也要把新结果读进来，
+       * 否则用户看到的还是打开页面那一刻的旧状态。30 秒轮询只在设置页挂载期间运行。
+       */
+      useEffect(() => {
+        const timer = setInterval(() => { refresh() }, 30000)
+        return () => clearInterval(timer)
+      }, [refresh])
 
       // 弹窗打开时按 Esc 关闭；只在弹窗期间挂监听，避免整个设置页常驻。
       useEffect(() => {
@@ -1475,6 +1028,86 @@ window.__ModuleLoader__.load({
         }
         return `${when} ${result.message || '签到成功'}`.trim()
       }
+
+      // ── 日常动作（今日签到 / 余额 / 模型状态）──────────────────
+      const onCheckInAccount = (account) => run(`checkIn:${account.id}`, () => rpc('checkInNow', {
+        accountId: account.id,
+      }), (result) => {
+        const attempt = result?.result
+        if (attempt?.ok === true) {
+          const base = attempt.message || '签到完成'
+          // 登录同时把模型 Key 准备好了：顺手告诉用户，省得他去令牌页找。
+          const key = attempt.apiKey
+          if (key?.ok === true && key.skipped !== true) return `${base}；${key.message}`
+          return base
+        }
+        throw new Error(attempt?.message || '签到没有成功，见下方说明')
+      })
+
+      const onRefreshAccount = (account) => run(`balance:${account.id}`, async () => {
+        const result = await rpc('refreshBalance', { accountId: account.id })
+        if (result?.ok === false) throw new Error(result.message || '刷新余额失败')
+        return result
+      }, (result) => `「${account.username}」余额已刷新：${formatBalance(result?.balance ?? null)}`)
+
+      const onCheckInAll = () => run('checkInAll', () => rpc('checkInAll'), (result) => {
+        const results = Array.isArray(result?.results) ? result.results : []
+        const failed = results.filter(entry => entry?.ok === false).length
+        return failed === 0
+          ? `已尝试 ${results.length} 个账号，都成功了`
+          : `已尝试 ${results.length} 个账号，其中 ${failed} 个失败，见卡片上的说明`
+      })
+
+      const onRefreshAll = () => run('balanceAll', async () => {
+        const result = await rpc('refreshBalance', { all: true })
+        const failed = (result?.results ?? []).filter(entry => entry?.ok === false).length
+        if (failed > 0) throw new Error(`有 ${failed} 个账号余额没能刷新，见卡片上的说明`)
+        return result
+      }, '所有账号的余额已刷新')
+
+      // 模型状态在页面中间靠下，报错也写在区块里：放到顶部提示用户得先往下找才能对上。
+      const onRefreshModelStatus = async () => {
+        setBusy('modelStatus')
+        setStatusError('')
+        setNotice('')
+        try {
+          await rpc('refreshModelStatus')
+          if (mounted.current) await refresh()
+        } catch (error) {
+          if (mounted.current) setStatusError(error instanceof Error ? error.message : String(error))
+        } finally {
+          if (mounted.current) setBusy('')
+        }
+      }
+
+      // 余额自动刷新：只在这个设置页挂载期间跑。
+      // 进入设置页立刻刷一次（用户来这多半就是看余额），之后按设置里的间隔重复；
+      // 离开设置页由 cleanup 停掉定时器，不在页面时不会再发刷新请求。
+      // 模型目录的后台定时刷新在 Host 侧（lib/service.js），与设置页是否打开无关。
+      const balanceMinutes = Math.max(1, Number(state?.settings?.balanceRefreshMinutes) || 3)
+      const poolHasAccounts = Array.isArray(state?.accounts) && state.accounts.length > 0
+      useEffect(() => {
+        if (!poolHasAccounts) return undefined
+        let cancelled = false
+        const tick = async () => {
+          if (cancelled) return
+          if (mounted.current) setBalanceRefreshing(true)
+          try {
+            const result = await rpc('refreshBalance', { all: true })
+            if (!cancelled && mounted.current && result?.state) setState(result.state)
+          } catch {
+            // 静默：自动刷新失败不打断用户正在做的事，卡片上的「最近结果」会体现。
+          } finally {
+            if (!cancelled && mounted.current) setBalanceRefreshing(false)
+          }
+        }
+        void tick()
+        const timer = setInterval(tick, balanceMinutes * 60000)
+        return () => {
+          cancelled = true
+          clearInterval(timer)
+        }
+      }, [balanceMinutes, poolHasAccounts])
 
       const closeAccountModal = () => {
         setAccountModal(null)
@@ -1555,6 +1188,25 @@ window.__ModuleLoader__.load({
 
       const onSetActive = (id) => run(`active:${id}`, () => rpc('setActiveAccount', { id }), '已切换当前账号')
 
+      // 取值方式立即落库，不等底部「保存设置」：它只影响模型请求从哪个账号取 Key，
+      // 和 UA / 刷新间隔那组表单是两套设置。
+      const onSetKeyStrategy = (next) => {
+        const pool = Array.isArray(state?.accounts) ? state.accounts : []
+        const currentFixed = state?.settings?.keyAccountId ?? ''
+        const fallbackFixed = pool.find(account => account.apiKey !== null && account.apiKey !== undefined)?.id
+          ?? pool[0]?.id
+          ?? ''
+        return run('keyRouting', () => rpc('saveSettings', {
+          keyStrategy: next,
+          keyAccountId: next === 'fixed' ? (currentFixed || fallbackFixed) : '',
+        }), (result) => `模型 Key 取值方式已改为「${KEY_STRATEGY_LABELS[result?.settings?.keyStrategy] ?? next}」`)
+      }
+
+      const onSetFixedAccount = (id) => run('keyRouting', () => rpc('saveSettings', {
+        keyStrategy: 'fixed',
+        keyAccountId: id,
+      }), '固定取值的账号已更新')
+
       const onToggleAccount = (account) => run(`enable:${account.id}`, () => rpc('setAccountEnabled', {
         id: account.id,
         enabled: account.enabled === false,
@@ -1627,13 +1279,39 @@ window.__ModuleLoader__.load({
         return result
       }, (result) => `已从站点同步 ${result?.models?.length ?? 0} 个模型`)
 
+      /**
+       * 用表单里尚未保存的 UA 草稿试一次站点：不改设置，也不推进轮询游标。
+       * 站点客户端白名单和 Key 是两回事，这里只回答「这个 UA 放不放行」。
+       */
+      const onTestSiteConfig = async () => {
+        setBusy('testSiteConfig')
+        setActionError('')
+        setNotice('')
+        setSiteTestResult(null)
+        try {
+          const result = await rpc('testSiteConfig', {
+            userAgent,
+            customUserAgent: customUserAgent.trim(),
+          })
+          if (mounted.current) setSiteTestResult(result)
+        } catch (error) {
+          if (mounted.current) setSiteTestResult({
+            ok: false,
+            message: error instanceof Error ? error.message : String(error),
+          })
+        } finally {
+          if (mounted.current) setBusy('')
+        }
+      }
+
       const onSaveSettings = () => run('settings', async () => {
         const result = await rpc('saveSettings', {
           balanceRefreshMinutes: Number(minutes),
-          modelRefreshHours: Number(hours),
+          modelRefreshMinutes: Number(modelMinutes),
           userAgent,
           customUserAgent: customUserAgent.trim(),
           reasoningEffort,
+          contextWindow: Number(contextWindow),
         })
         if (mounted.current) {
           setDirty(false)
@@ -1643,10 +1321,11 @@ window.__ModuleLoader__.load({
             if (typeof saved.userAgent === 'string') setUserAgent(saved.userAgent)
             if (typeof saved.customUserAgent === 'string') setCustomUserAgent(saved.customUserAgent)
             if (typeof saved.reasoningEffort === 'string') setReasoningEffort(saved.reasoningEffort)
+            if (saved.contextWindow !== undefined) setContextWindow(String(saved.contextWindow))
           }
         }
         return result
-      }, (result) => `已保存：余额每 ${result?.settings?.balanceRefreshMinutes ?? minutes} 分钟刷新，模型目录每 ${result?.settings?.modelRefreshHours ?? hours} 小时刷新；UA 与默认思考等级已生效`)
+      }, (result) => `已保存：余额每 ${result?.settings?.balanceRefreshMinutes ?? minutes} 分钟刷新，模型目录每 ${result?.settings?.modelRefreshMinutes ?? modelMinutes} 分钟刷新；UA、默认思考等级与上下文窗口（${contextWindowShort(result?.settings?.contextWindow ?? contextWindow)}）已生效`)
 
       const onToggleCheckIn = () => run('checkInToggle', () => rpc('setCheckInEnabled', {
         enabled: state?.schedule?.enabled === false,
@@ -1672,13 +1351,54 @@ window.__ModuleLoader__.load({
       const keySet = state.apiKey !== null
       const providerOk = state.provider?.registered === true
       const accounts = Array.isArray(state.accounts) ? state.accounts : []
+      const keyRouting = state.keyRouting ?? {}
+      const savedKeyStrategy = KEY_STRATEGY_LABELS[state.settings?.keyStrategy] !== undefined
+        ? state.settings.keyStrategy
+        : 'manual'
+      const keyStrategy = keyRouting.strategy ?? savedKeyStrategy
+      const keyEligible = Array.isArray(keyRouting.eligible)
+        ? keyRouting.eligible
+        : accounts
+          .filter(account => account.apiKey !== null && account.apiKey !== undefined)
+          .map(account => ({ id: account.id, username: account.username }))
+      const keySelectedAccount = accounts.find(account => account.id === keyRouting.selectedAccountId)
+      const keyLastAccount = accounts.find(account => account.id === keyRouting.lastAccountId)
+      const keyFixedId = state.settings?.keyAccountId ?? ''
+      const keyRoutingFallback = keyRouting.fallback === 'fixed-account-missing'
       const userAgentPresets = Array.isArray(state.userAgentPresets) ? state.userAgentPresets : []
       const reasoningLevels = Array.isArray(state.reasoningEffortLevels) && state.reasoningEffortLevels.length > 0
         ? state.reasoningEffortLevels
         : REASONING_EFFORT_FALLBACK_LEVELS
+      // Host 给的选项之外，若当前保存的是自定义值（比如配置文件里写死的窗口），
+      // 也把它挂进下拉，避免 select 悄悄显示成别的长度。
+      const contextWindowOptions = Array.isArray(state.contextWindowOptions) && state.contextWindowOptions.length > 0
+        ? state.contextWindowOptions
+        : CONTEXT_WINDOW_FALLBACK_OPTIONS
+      const contextWindowChoices = [...new Set(contextWindowOptions.map(Number).filter(num => Number.isFinite(num) && num > 0))]
+      const currentContextWindow = Number(contextWindow)
+      if (Number.isFinite(currentContextWindow) && currentContextWindow > 0 && !contextWindowChoices.includes(currentContextWindow)) {
+        contextWindowChoices.push(currentContextWindow)
+      }
+      contextWindowChoices.sort((a, b) => a - b)
       const needsFirstRun = !accountSet || !keySet
       const checkInEnabled = state.schedule?.enabled !== false
       const providerEnabled = state.provider?.enabled === true
+      const last = state.lastResult
+      // 模型状态：站点看板最近一次快照，没读过就是 null。
+      const modelStatus = state.modelStatus ?? null
+      const statusModels = Array.isArray(modelStatus?.models) ? modelStatus.models : []
+      const statusTiles = modelStatus?.tiles ?? null
+      const modelsUp = typeof statusTiles?.modelsUp === 'number' ? statusTiles.modelsUp : null
+      const modelsTotal = typeof statusTiles?.modelsTotal === 'number' ? statusTiles.modelsTotal : null
+      // 顶部徽标只用站点给的汇总数字；没给就不猜。
+      const statusOverall = modelsUp !== null && modelsTotal !== null && modelsTotal > 0
+        ? modelsUp === modelsTotal
+          ? { label: '全部可用', tone: 'ok' }
+          : modelsUp > 0
+            ? { label: `${modelsTotal - modelsUp} 个异常`, tone: 'warn' }
+            : { label: '全部不可用', tone: 'error' }
+        : null
+
       const activeAccount = accounts.find(account => account.active === true)
       const modalAccount = accountModal === null
         ? undefined
@@ -1689,10 +1409,6 @@ window.__ModuleLoader__.load({
         && (modalUsername.trim() === '' || modalPassword === '')
 
       return h('div', { style: S.root },
-        h('div', { style: S.hero },
-          h('div', null,
-            h('div', { style: S.heroTitle }, 'AgentRouter 设置'),
-            h('div', { style: S.heroSub }, '账号池、模型 Key、模型供应商、刷新节奏与开关。'))),
         notice !== '' ? h(Notice, null, notice) : null,
         actionError !== '' ? h(Notice, { tone: 'error' }, actionError) : null,
         loadError !== '' ? h(Notice, { tone: 'error' }, `状态刷新失败：${loadError}`) : null,
@@ -1702,6 +1418,29 @@ window.__ModuleLoader__.load({
               h('div', null, '当前 DSH 组合没有凭据服务，插件无法保存账号与 API Key。'),
               h('div', { style: { marginTop: 4 } },
                 '签到与模型供应商仍会在已配置的情况下工作，但在这个组合里没法完成配置。')))
+          : null,
+
+        // ── 上次结果 ───────────────────────────────────────────
+        last !== null && last !== undefined && last.ok !== true
+          ? h(Notice, { tone: 'error' },
+            h('div', null,
+              h('div', null, `上次尝试失败（${relativeTime(last.at)}）：${last.message || '未知原因'}`),
+              h('div', { style: { marginTop: 4 } }, explainError(last))))
+          : null,
+        // 登录成功但额度没确认到账：中性提示，不是错误。
+        last !== null && last !== undefined && last.ok === true && last.credited !== true
+          ? h(Notice, null,
+            h('div', null,
+              h('div', null, `上次登录（${relativeTime(last.at)}）：${last.message || '登录成功'}`),
+              h('div', { style: { marginTop: 4 } },
+                '站点这次没有确认额度是否到账。若余额和昨天一样，可能今天已经签过；明天插件会自动再试。')))
+          : null,
+        // 登录成功但模型 Key 没同步成功：单独提示，别混进「签到失败」里。
+        last !== null && last !== undefined && last.ok === true && last.apiKey?.ok === false
+          ? h(Notice, { tone: 'error' },
+            h('div', null,
+              h('div', null, `模型 Key 没能自动获取：${last.apiKey.message || '未知原因'}`),
+              h('div', { style: { marginTop: 4 } }, explainError(last.apiKey))))
           : null,
 
         // ── 首次配置引导 ───────────────────────────────────────
@@ -1717,7 +1456,7 @@ window.__ModuleLoader__.load({
                 '刚添加的弹窗会留在编辑状态，点「自动获取模型 Key」→ ',
                 h('strong', null, '插件登录站点、复用或创建一个专用令牌'),
                 '并把 key 存进凭据库（不想自动获取也可以手动粘一个兜底）'),
-              h('li', null, '回到插件页点「立即签到」确认一次，看到余额就算通了')),
+              h('li', null, '在本页的账号池里点「立即签到」确认一次，看到余额就算通了')),
             h('p', { style: { ...S.sectionHint, margin: '8px 0 0' } },
               '账号密码只用来登录站点，模型 Key 才是调用模型用的凭据。两者插件都会存进 DSH 的凭据库；每次登录成功后，模型 Key 也会自动确认一遍是否仍然可用。'))
           : null,
@@ -1729,14 +1468,72 @@ window.__ModuleLoader__.load({
             accounts.length === 0
               ? h(Badge, null, '空')
               : h(Badge, { tone: 'ok' }, `${accounts.length} 个账号`),
-            h('div', { style: { marginLeft: 'auto' } },
+            h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8, flexWrap: 'wrap' } },
+              h(ActionButton, {
+                onClick: onCheckInAll,
+                busy: busy === 'checkInAll',
+                disabled: accounts.length === 0 || busy !== '',
+                title: accounts.length === 0 ? '先添加一个账号' : '只签到勾选了「自动签到（仅此账号）」的账号',
+              }, '全部签到'),
+              h(ActionButton, {
+                onClick: onRefreshAll,
+                busy: busy === 'balanceAll',
+                disabled: accounts.length === 0 || busy !== '',
+              }, '全部刷新余额'),
               h(ActionButton, {
                 tone: 'primary',
                 onClick: openAddAccount,
                 disabled: busy !== '',
               }, '添加账号'))),
           h('p', { style: S.sectionHint },
-            '每个账号一份独立的用户名密码和模型 Key，存在 DSH 的凭据库里。当前账号决定模型调用用谁的 Key、读谁的模型状态。「自动签到（仅此账号）」按账号单独开关：只有勾选的账号才会每天自动登录领额度；未勾选的仍可手动签到。'),
+            '每个账号一份独立的用户名密码和模型 Key，存在 DSH 的凭据库里。当前账号只决定读谁的模型状态；模型调用的 Key 由上面的取值方式决定。「自动签到（仅此账号）」按账号单独开关：只有勾选的账号才会每天自动登录领额度；未勾选的仍可手动签到。'),
+          h('div', { style: { ...S.keyBox, marginTop: 4 } },
+            h('div', { style: S.keyHead },
+              h('span', { style: S.keyTitle }, '模型 Key 取值'),
+              h(Badge, null, `下次用：${keySelectedAccount?.username ?? '暂无可用 Key'}`),
+              keyLastAccount !== undefined
+                ? h('span', { style: { ...S.sectionHint, margin: 0 } }, `上次用：${keyLastAccount.username}`)
+                : null),
+            h('div', { style: S.row },
+              h('label', { style: { ...S.label, flex: '1 1 220px' } }, '每次模型请求从账号池怎么取 Key',
+                h('select', {
+                  style: S.input,
+                  value: savedKeyStrategy,
+                  disabled: busy !== '' || accounts.length === 0,
+                  onChange: (event) => { void onSetKeyStrategy(event.target.value) },
+                },
+                h('option', { value: 'manual' }, KEY_STRATEGY_LABELS.manual),
+                h('option', { value: 'round-robin' }, KEY_STRATEGY_LABELS['round-robin']),
+                h('option', { value: 'fixed' }, KEY_STRATEGY_LABELS.fixed))),
+              savedKeyStrategy === 'fixed'
+                ? h('label', { style: { ...S.label, flex: '1 1 220px' } }, '固定使用这个账号的 Key',
+                  h('select', {
+                    style: S.input,
+                    value: keyFixedId,
+                    disabled: busy !== '' || accounts.length === 0,
+                    onChange: (event) => { void onSetFixedAccount(event.target.value) },
+                  },
+                  accounts.length === 0 ? h('option', { value: '' }, '账号池是空的') : null,
+                  keyFixedId !== '' && !accounts.some(account => account.id === keyFixedId)
+                    ? h('option', { value: keyFixedId }, '原账号已不存在')
+                    : null,
+                  accounts.map(account => h('option', { key: account.id, value: account.id },
+                    `${account.username}${account.apiKey !== null && account.apiKey !== undefined ? '' : '（未配置 Key）'}`))))
+                : null),
+            h('p', { style: S.sectionHint },
+              keyStrategy === 'round-robin'
+                ? `每次模型请求按账号池顺序使用下一把有 Key 的 Key（当前 ${keyEligible.length} 个可用）；同一次请求的重试沿用同一把。不会改变「当前账号」，重启后从账号池顺序重新开始。`
+                : keyStrategy === 'fixed'
+                  ? '始终使用固定账号的模型 Key，不受「当前账号」影响。这个账号被删除时会自动回退为手动（当前账号）。'
+                  : '每次模型请求使用「当前账号」的模型 Key。要换 Key 时，点账号卡片的「设为当前」；已经发出的请求不受影响。'),
+            keyStrategy === 'round-robin'
+              ? h('p', { style: S.sectionHint },
+                `参与轮询：${keyEligible.length === 0 ? '暂无有 Key 的账号' : keyEligible.map(entry => entry.username).join(' → ')}`)
+              : null,
+            keyRoutingFallback
+              ? h(Notice, null,
+                '原来固定使用的账号已不在账号池，模型请求已临时回退为「手动（当前账号）」。重新选一个固定账号即可恢复，或把取值方式改回手动。')
+              : null),
           accounts.length === 0
             ? h(Notice, null, '账号池是空的。点「添加账号」后，插件才能自动签到、取模型 Key。')
             : h('div', { style: S.pool }, accounts.map(account => {
@@ -1748,21 +1545,28 @@ window.__ModuleLoader__.load({
                   account.enabled === false ? h(Badge, null, '不自动签到') : null,
                   h('span', { style: S.accountBalance }, formatBalance(account.balance))),
                 h('div', { style: S.accountMeta },
-                  account.checkedInToday
+                  // 站点把「今天登录过」和「刚发放额度」混成一个标记、余额又常读不到：
+                  // 已登录但未确认到账时不能直接显示成绿色「已签到」。
+                  account.creditedToday === true
                     ? h(Badge, { tone: 'ok' }, '今日已签到')
-                    : h(Badge, account.lastResult?.ok === false ? 'warn' : null, '今日未签到'),
+                    : account.checkedInToday === true
+                      ? h(Badge, { tone: 'warn' }, '今日已登录，站点未确认签到')
+                      : h(Badge, account.lastResult?.ok === false ? 'warn' : null, '今日未签到'),
                   keySaved
-                    ? h(Badge, { tone: 'ok' }, `模型 Key ${account.apiKey.preview}`)
+                    ? h(Badge, { tone: 'ok' }, `模型 Key ${account.apiKey.source === 'auto' ? '自动获取' : '手动填写'} ${account.apiKey.preview}`)
                     : h(Badge, { tone: 'warn' }, '模型 Key 未配置'),
                   account.keySync !== null && account.keySync !== undefined && account.keySync.ok === false
                     ? h(Badge, { tone: 'warn' }, '模型 Key 获取失败')
                     : null,
                   h('span', null, describeResult(account.lastResult)),
-                  account.balance?.at ? h('span', null, `余额更新于 ${relativeTime(account.balance.at)}`) : null),
+                  account.lastSuccessDate ? h('span', null, `签到日期 ${account.lastSuccessDate}`) : null,
+                  account.balance?.unknown === true
+                    ? h('span', null, '站点未返回余额')
+                    : account.balance?.at ? h('span', null, `余额更新于 ${relativeTime(account.balance.at)}`) : null),
                 h('div', { style: S.row },
                   h('label', {
                     style: S.accountToggle,
-                    title: '勾选后，每天的自动签到只处理这个账号；不勾选就跳过，仍可在插件页手动签到。',
+                    title: '勾选后，每天的自动签到只处理这个账号；不勾选就跳过，仍可在本页手动签到。',
                   },
                   h('input', {
                     type: 'checkbox',
@@ -1771,6 +1575,16 @@ window.__ModuleLoader__.load({
                     onChange: () => onToggleAccount(account),
                   }),
                   '自动签到（仅此账号）'),
+                  h(ActionButton, {
+                    onClick: () => onCheckInAccount(account),
+                    busy: busy === `checkIn:${account.id}`,
+                    disabled: busy !== '',
+                  }, '立即签到'),
+                  h(ActionButton, {
+                    onClick: () => onRefreshAccount(account),
+                    busy: busy === `balance:${account.id}`,
+                    disabled: busy !== '',
+                  }, '刷新余额'),
                   !account.active
                     ? h(ActionButton, {
                       onClick: () => onSetActive(account.id),
@@ -1793,30 +1607,41 @@ window.__ModuleLoader__.load({
           state.schedule?.enabled === false
             ? h(Notice, null,
               h('div', null,
-                '自动签到已暂停（在下面的开关里可以恢复）。插件不会每天自动登录，但插件页的「立即签到」仍然可用。'))
+                '自动签到已暂停（在下面的开关里可以恢复）。插件不会每天自动登录，但本页的「立即签到」仍然可用。'))
             : null,
           h(Notice, null,
             h('div', null,
               h('strong', null, '注意：'),
               '如果某个账号当初是用 GitHub 授权注册的 AgentRouter、从没设过站点密码，需要先到站点「个人设置 → 修改密码」设置一个密码，插件才能登录。')),
           h('p', { style: S.sectionHint },
-            '添加账号不会自动把它设为当前账号；密码只保存在 DSH 的凭据库里。手动填写的模型 Key 不会被登录后的自动同步覆盖。')),
+            '添加账号不会自动把它设为当前账号；密码只保存在 DSH 的凭据库里。手动填写的模型 Key 不会被登录后的自动同步覆盖。'),
+          h('p', { style: S.sectionHint },
+            `打开本页时，余额每 ${balanceMinutes} 分钟自动刷新一次${balanceRefreshing ? '（正在刷新…）' : ''}；离开本页就停。刷新节奏在下面「模型请求与刷新」里改。`)),
 
         // ── 供应商 ─────────────────────────────────────────────
         h('div', { style: S.section },
           h('div', { style: S.sectionHead },
-            h('span', { style: S.sectionTitle }, '模型供应商'),
+            h('span', { style: S.sectionTitle }, '模型供应商与状态'),
             providerOk
               ? h(Badge, { tone: 'ok' }, `已注册为 ${state.provider.id}`)
               : state.provider.enabled
                 ? h(Badge, { tone: 'warn' }, '注册失败')
                 : h(Badge, null, '已关闭'),
+            statusOverall !== null
+              ? h(Badge, { tone: statusOverall.tone }, statusOverall.label)
+              : h(Badge, null, modelStatus === null ? '模型状态未获取' : '模型状态无汇总'),
             h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8 } },
               h(ActionButton, {
                 onClick: onRefreshModels,
                 busy: busy === 'models',
                 disabled: busy !== '',
-              }, '同步模型列表'))),
+              }, '同步模型列表'),
+              h(ActionButton, {
+                onClick: onRefreshModelStatus,
+                busy: busy === 'modelStatus',
+                disabled: busy !== '' || !accountSet,
+                title: accountSet ? undefined : '先在账号池里保存站点账号密码',
+              }, modelStatus === null ? '获取模型状态' : '刷新状态'))),
           h('p', { style: S.sectionHint },
             providerOk
               ? `已把 AgentRouter 接进 DSH 的模型选择，共 ${state.models.length} 个模型${state.modelsAt !== null ? `（同步于 ${relativeTime(state.modelsAt)}）` : ''}。`
@@ -1841,10 +1666,7 @@ window.__ModuleLoader__.load({
                   h('td', { style: S.td }, h('code', { style: S.mono }, state.provider.id))),
                 h('tr', null,
                   h('td', { style: S.th }, '连接方式'),
-                  h('td', { style: S.td },
-                    state.provider.mode === 'direct'
-                      ? '直连站点（不经过本机转发）'
-                      : '本机回环转发（只监听 127.0.0.1）')),
+                  h('td', { style: S.td }, '本机回环转发（只监听 127.0.0.1）')),
                 h('tr', null,
                   h('td', { style: S.th }, '请求地址'),
                   h('td', { style: S.td },
@@ -1852,17 +1674,11 @@ window.__ModuleLoader__.load({
                       ? h('code', { style: S.mono }, state.provider.baseURL)
                       : h('span', { style: S.heroSub }, '转发端点未启动（供应商未注册）'))),
                 h('tr', null,
-                  h('td', { style: S.th }, '凭据库里的名字'),
-                  h('td', { style: S.td },
-                    keySet
-                      ? h('code', { style: S.mono }, state.provider.apiKeyRef)
-                      : h('span', { style: S.heroSub }, '尚未配置 Key'))),
-                h('tr', null,
                   h('td', { style: S.th }, '请求 User-Agent'),
                   h('td', { style: S.td },
                     state.provider.userAgent !== null && state.provider.userAgent !== undefined
                       ? h('code', { style: S.mono }, state.provider.userAgent)
-                      : h('span', { style: S.heroSub }, '直连：使用 DSH 自身 User-Agent'))),
+                      : h('span', { style: S.heroSub }, '透传 DSH 自身 User-Agent'))),
                 h('tr', null,
                   h('td', { style: S.th }, '失败自动重试'),
                   h('td', { style: S.td },
@@ -1871,10 +1687,8 @@ window.__ModuleLoader__.load({
                 h('tr', null,
                   h('td', { style: S.th }, '转发统计'),
                   h('td', { style: S.td },
-                    state.provider.mode === 'direct'
-                      ? '直连模式不经过本机转发'
-                      : state.provider.stats === null
-                        ? '转发端点未启动'
+                    state.provider.stats === null
+                      ? '转发端点未启动'
                       : `请求 ${state.provider.stats.requests} 次 · 触发重试 ${state.provider.stats.retries} 次 · 重试后仍失败 ${state.provider.stats.exhausted} 次`))))
             : null,
           h(Notice, null,
@@ -1885,9 +1699,9 @@ window.__ModuleLoader__.load({
                 h('code', { style: S.mono }, 'unauthorized client detected'),
                 '（与 API Key 对不对无关）。默认在 ',
                 h('code', { style: S.mono }, '127.0.0.1'),
-                ' 上起一个只供本机使用的转发端点，由它把 UA 换成这里选的预设再发出去。也可以选择「DeepSeek Harness」直连站点 /v1、不经过本机转发，此时使用 DSH 自身的 UA。'),
+                ' 上起一个只供本机使用的转发端点，模型请求始终经过它，由它把 UA 换成这里选的预设再发出去。选「DeepSeek Harness」时转发端点透传 DSH 自身的 UA，仍然经过本机转发。'),
               h('div', { style: { marginTop: 6 } },
-                '转发端点只监听回环地址，路径里带随机串。站点若收紧客户端白名单，可以在上面的 User-Agent 里换别的预设，或选「自定义」填写站点允许的标识。直连是否放行取决于站点当前策略，保存后请在模型选择器里实际发一条消息验证。'))),
+                '转发端点只监听回环地址，路径里带随机串。站点若收紧客户端白名单，可以在下面的 User-Agent 里换别的预设，或选「自定义」填写站点允许的标识，再用「测试站点放行」确认当前 UA 是否被允许。'))),
           h('div', { style: S.row },
             state.models.length === 0
               ? h('span', { style: S.sectionHint }, '还没有模型数据，点上面的「同步模型列表」。')
@@ -1909,6 +1723,119 @@ window.__ModuleLoader__.load({
                     h('td', { style: S.td }, String(model.completionRatio)))))))
             : null),
 
+          h('p', { style: S.sectionHint },
+            '数据来自站点「模型状态」页（近 ',
+            modelStatus?.windowHours ?? 24,
+            ' 小时）。每格是一次心跳：绿=可用，黄=异常，红=不可用，灰=无调用；鼠标停在格子上能看到具体时间。'),
+          modelStatus === null
+            ? h('p', { style: S.sectionHint },
+              accountSet
+                ? '还没读取过。点「获取模型状态」，插件会用账号登录站点读一次（登录即签到，不会重复发放额度）。'
+                : '先在账号池里保存账号密码，就能读取站点模型状态。')
+            : (modelStatus.banner !== null && modelStatus.banner !== undefined && modelStatus.banner.text !== ''
+              ? h(Notice, {
+                tone: modelStatus.banner.level === 'warn'
+                  ? 'warn'
+                  : modelStatus.banner.level === 'bad' ? 'error' : undefined,
+              }, modelStatus.banner.text)
+              : null),
+          statusError !== ''
+            ? h(Notice, { tone: 'error' },
+              h('div', null,
+                h('div', null, `读取模型状态失败：${statusError}`),
+                h('div', { style: { marginTop: 4 } },
+                  '模型状态需要站点登录态。确认账号池里保存的账号密码有效、站点能正常打开；若站点改版或临时故障，过一会儿再试。')))
+            : null,
+          modelStatus === null
+            ? null
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+              statusTiles !== null
+                ? h('div', { style: S.tileRow },
+                  h('div', { style: S.tile },
+                    h('span', { style: S.tileValue }, formatPercent(statusTiles.successRate24h)),
+                    h('span', { style: S.tileLabel }, '近 24 小时可用率')),
+                  h('div', { style: S.tile },
+                    h('span', { style: S.tileValue },
+                      modelsUp !== null && modelsTotal !== null ? `${modelsUp} / ${modelsTotal}` : '—'),
+                    h('span', { style: S.tileLabel }, '可用模型')))
+                : null,
+              // 为什么不用表格：心跳条要 70 多格，六列表格在设置页宽度下必然横向滚动，
+              // 而心跳正是最该一眼看到的列。改成每个模型一块：上面一行是名字/状态/指标，
+              // 下面一行是撑满宽度的整条心跳——不用滚就能看全。
+              statusModels.length === 0
+                ? h('p', { style: S.sectionHint }, '站点这次没有返回任何模型状态。')
+                : h('div', { style: { display: 'flex', flexDirection: 'column' } },
+                  statusModels.map(model => {
+                    const latest = latestHeartbeatOf(model, modelStatus.bucketSeconds ?? 1200)
+                    return h('div', { key: model.name, style: S.statusRow },
+                      h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 } },
+                        h('code', { style: S.mono }, model.name),
+                        h(Badge, { tone: MODEL_STATUS_TONES[model.status] },
+                          MODEL_STATUS_LABELS[model.status] ?? '未知'),
+                        latest !== null && latest.tier !== 'none'
+                          ? h('span', {
+                            style: { ...S.heroSub, fontSize: 11 },
+                            title: latest.at !== null
+                              ? `最近一次非灰心跳：${formatTime(new Date(latest.at).toISOString(), state.timeZone)}`
+                              : undefined,
+                          }, `最近有效心跳：${TIER_LABELS[latest.tier] ?? latest.tier}`)
+                          : null,
+                        Array.isArray(model.apis) && model.apis.length > 0
+                          ? h('span', { style: { ...S.heroSub, fontSize: 11, marginLeft: 'auto' } }, model.apis.join(' · '))
+                          : null),
+                      h('div', { style: { ...S.summary, fontSize: 12, fontVariantNumeric: 'tabular-nums' } },
+                        h('span', null, `可用率 ${formatPercent(model.successRate24h)}`),
+                        h('span', null, `首字延迟 P90 ${formatLatency(model.ttftP90Ms24h)}`),
+                        h('span', null, `平均延迟 ${formatLatency(model.avgLatencyMs)}`)),
+                      heartbeatBar(model, modelStatus.bucketSeconds ?? 1200, state.timeZone))
+                  })),
+              h('div', { style: { ...S.summary, fontSize: 11, gap: 12 } },
+                Object.keys(TIER_LABELS).map(tier => h('span', {
+                  key: tier,
+                  style: { display: 'inline-flex', alignItems: 'center', gap: 3 },
+                },
+                h('span', { style: { ...S.heartbeatCell(tier), width: 8, height: 10 } }),
+                TIER_LABELS[tier]))),
+              h('div', { style: { ...S.summary, fontSize: 11 } },
+                `数据更新于 ${modelStatus.generatedAt !== null ? formatTime(modelStatus.generatedAt, state.timeZone) : '—'}`,
+                ` · 窗口 ${modelStatus.windowHours ?? 24}h`,
+                // 每格时长原来写在表格列头里，改成卡片式后挪到这里，避免读者不知道一格的粒度。
+                ` · 每格 ${Math.max(1, Math.round((modelStatus.bucketSeconds ?? 1200) / 60))} 分钟`,
+                typeof modelStatus.at === 'string' ? ` · 读取于 ${relativeTime(modelStatus.at)}` : '',
+                ` · 每 ${state.modelStatusRefresh?.intervalMinutes ?? 5} 分钟自动刷新`,
+                state.modelStatusRefresh?.nextAt
+                  ? ` · 下次 ${formatTime(state.modelStatusRefresh.nextAt, state.timeZone)}`
+                  : '')),
+
+        // ── 历史 ───────────────────────────────────────────────
+        h('div', { style: S.section },
+          h('div', { style: S.sectionHead },
+            h('span', { style: S.sectionTitle }, '签到历史'),
+            h(Badge, null, state.history.length > HISTORY_LIMIT
+              ? `共 ${state.history.length} 条，显示最近 ${HISTORY_LIMIT} 条`
+              : `${state.history.length} 条`),
+            h('div', { style: { marginLeft: 'auto' } },
+              h(ActionButton, { onClick: () => setShowHistory(v => !v) },
+                showHistory ? '收起' : '展开'))),
+          showHistory
+            ? (state.history.length === 0
+              ? h('p', { style: S.sectionHint }, '还没有签到记录。')
+              : h('table', { style: S.table },
+                h('thead', null,
+                  h('tr', null,
+                    h('th', { style: S.th }, '时间'),
+                    h('th', { style: S.th }, '结果'),
+                    h('th', { style: S.th }, '说明'),
+                    h('th', { style: S.th }, '余额'))),
+                h('tbody', null,
+                  state.history.slice(0, HISTORY_LIMIT).map((entry, index) => h('tr', { key: `${entry.at}-${index}` },
+                    h('td', { style: S.td }, formatTime(entry.at, state.timeZone)),
+                    h('td', { style: S.td },
+                      entry.ok ? h(Badge, { tone: 'ok' }, '成功') : h(Badge, { tone: 'warn' }, '失败')),
+                    h('td', { style: S.td }, entry.message || '—'),
+                    h('td', { style: S.td }, typeof entry.balance === 'number' ? `$${entry.balance.toFixed(4)}` : '—'))))))
+            : null),
+
         // 模型请求与刷新节奏
         h('div', { style: S.section },
           h('div', { style: S.sectionHead },
@@ -1924,10 +1851,12 @@ window.__ModuleLoader__.load({
               h(ActionButton, {
                 onClick: () => {
                   setMinutes(String(state.settings?.balanceRefreshMinutes ?? 3))
-                  setHours(String(state.settings?.modelRefreshHours ?? 5))
+                  setModelMinutes(String(state.settings?.modelRefreshMinutes ?? 300))
                   setUserAgent(String(state.settings?.userAgent ?? state.provider?.userAgentPreset ?? 'claude-code'))
                   setCustomUserAgent(String(state.settings?.customUserAgent ?? state.provider?.customUserAgent ?? ''))
                   setReasoningEffort(String(state.settings?.reasoningEffort ?? ''))
+                  setContextWindow(String(state.settings?.contextWindow ?? CONTEXT_WINDOW_FALLBACK))
+                  setSiteTestResult(null)
                   setDirty(false)
                 },
                 disabled: busy !== '' || !dirty,
@@ -1938,7 +1867,7 @@ window.__ModuleLoader__.load({
                 style: S.input,
                 value: userAgent,
                 disabled: busy !== '',
-                onChange: (event) => { setUserAgent(event.target.value); setDirty(true) },
+                onChange: (event) => { setUserAgent(event.target.value); setDirty(true); setSiteTestResult(null) },
               },
               userAgentPresets.map(preset => h('option', { key: preset.id, value: preset.id }, preset.label)),
               h('option', { value: 'custom' }, '自定义 User-Agent'))),
@@ -1951,19 +1880,43 @@ window.__ModuleLoader__.load({
                   spellCheck: false,
                   placeholder: '填写站点允许的客户端标识',
                   disabled: busy !== '',
-                  onChange: (event) => { setCustomUserAgent(event.target.value); setDirty(true) },
+                  onChange: (event) => { setCustomUserAgent(event.target.value); setDirty(true); setSiteTestResult(null) },
                 }))
               : null),
           userAgent === 'deepseek-harness'
-            ? h(Notice, { tone: 'warn' },
+            ? h(Notice, null,
               h('div', null,
-                h('strong', null, '直连需实测：'),
-                '这种模式不经过本机转发，直接请求站点 /v1，并使用 DSH 自身的 User-Agent。站点当前是否放行取决于它的策略，保存后请在模型选择器里实际发一条消息验证；如果返回 ',
-                h('code', { style: S.mono }, 'unauthorized client detected'),
-                '，请换回其他预设。'))
+                h('strong', null, '透传 DSH 自身的 User-Agent：'),
+                '保存后，模型请求仍会经过本机回环转发，但转发端点不替换 UA，而是原样透传 DSH 发来的 User-Agent。站点当前是否放行取决于它的策略，可以先用下面的「测试站点放行」确认。'))
             : null,
           h('p', { style: { ...S.sectionHint, margin: 0 } },
-            '非直连模式由本机回环转发把请求的 User-Agent 改成所选预设。站点若收紧客户端白名单，换一个预设或选「自定义」。'),
+            '模型请求始终由本机回环转发；转发时会把 User-Agent 改成这里选择的预设。站点若收紧客户端白名单，换一个预设或选「自定义」。'),
+          h('div', { style: S.row },
+            h(ActionButton, {
+              onClick: onTestSiteConfig,
+              busy: busy === 'testSiteConfig',
+              disabled: busy !== '',
+            }, '测试站点放行'),
+            h('span', { style: S.sectionHint },
+              '用上面表单里的 UA 草稿请求站点模型列表（不保存设置），不会发起模型对话。')),
+          siteTestResult !== null
+            ? h(Notice, { tone: siteTestResult.ok === true ? undefined : 'error' },
+              h('div', null,
+                h('div', null, siteTestResult.ok === true ? '站点允许这个 User-Agent' : '站点没有放行这个 User-Agent'),
+                h('div', { style: { marginTop: 4 } },
+                  siteTestResult.message || (siteTestResult.ok === true ? '测试通过。' : '站点拒绝了这次请求。')),
+                typeof siteTestResult.userAgent === 'string' && siteTestResult.userAgent !== ''
+                  ? h('div', { style: { marginTop: 4 } },
+                    '测试用的 User-Agent：',
+                    h('code', { style: S.mono }, siteTestResult.userAgent))
+                  : null,
+                typeof siteTestResult.accountId === 'string' && siteTestResult.accountId !== ''
+                  ? h('div', { style: { marginTop: 4 } },
+                    '测试使用账号池里「',
+                    accounts.find(account => account.id === siteTestResult.accountId)?.username ?? siteTestResult.accountId,
+                    '」的 Key。')
+                  : null))
+            : null,
           h('div', { style: S.row },
             h('label', { style: { ...S.label, flex: '1 1 320px' } }, '默认思考等级（reasoning effort）',
               h('select', {
@@ -1978,8 +1931,20 @@ window.__ModuleLoader__.load({
                   : (REASONING_EFFORT_LABELS[level] ?? level)))))),
           h('p', { style: { ...S.sectionHint, margin: 0 } },
             '默认值会写进模型供应商的模型配置，也可在 DSH 模型选择器里按模型单独切换思考等级；off 表示明确关闭，不会发送 reasoning_effort。'),
+          h('div', { style: S.row },
+            h('label', { style: { ...S.label, flex: '1 1 320px' } }, '上下文窗口（上下文长度，决定自动压缩时机）',
+              h('select', {
+                style: S.input,
+                value: contextWindow,
+                disabled: busy !== '',
+                onChange: (event) => { setContextWindow(event.target.value); setDirty(true) },
+              },
+              contextWindowChoices.map(value => h('option', { key: String(value), value: String(value) },
+                contextWindowOptionLabel(value)))))),
+          h('p', { style: { ...S.sectionHint, margin: 0 } },
+            '窗口越大，DSH 自动压缩历史越晚：默认 1M tokens，按 DSH 默认策略约到 80 万 tokens 才触发压缩；调小会更早压缩。这里只调整 DSH 的上下文预算，不会改变模型真实能力——请按模型实际支持的上下文长度选择，填得过高时请求可能被站点拒绝。保存后立即更新模型供应商的窗口，已打开的会话也会按新窗口重新计算压缩阈值。'),
           h('p', { style: S.sectionHint },
-            '余额只在插件面板打开时刷新：进入面板立刻刷一次，之后按下面的间隔重复；离开面板就停，不在页面时不发请求。'),
+            '余额只在本设置页打开时刷新：进入本页立刻刷一次，之后按下面的间隔重复；离开本页就停，不在页面时不发请求。'),
           h('div', { style: S.row },
             h('label', { style: S.label }, '余额刷新间隔（分钟，1–1440）',
               h('input', {
@@ -1991,18 +1956,18 @@ window.__ModuleLoader__.load({
                 value: minutes,
                 onChange: (event) => { setMinutes(event.target.value); setDirty(true) },
               })),
-            h('label', { style: S.label }, '模型目录刷新间隔（小时，1–168）',
+            h('label', { style: S.label }, '模型目录刷新间隔（分钟，1–10080）',
               h('input', {
                 style: S.input,
                 type: 'number',
                 min: 1,
-                max: 168,
+                max: 10080,
                 step: 1,
-                value: hours,
-                onChange: (event) => { setHours(event.target.value); setDirty(true) },
+                value: modelMinutes,
+                onChange: (event) => { setModelMinutes(event.target.value); setDirty(true) },
               }))),
           h('p', { style: { ...S.sectionHint, margin: 0 } },
-            `模型目录由 Host 的定时器每 ${state.settings?.modelRefreshHours ?? 5} 小时刷新一次，面板关着也会刷；最后一次同步于 ${state.modelsAt !== null ? relativeTime(state.modelsAt) : '从未'}。`)),
+            `模型目录由 Host 的定时器每 ${state.settings?.modelRefreshMinutes ?? 300} 分钟刷新一次，设置页关着也会刷；最后一次同步于 ${state.modelsAt !== null ? relativeTime(state.modelsAt) : '从未'}。`)),
 
         // 开关
         h('div', { style: S.section },
@@ -2048,6 +2013,13 @@ window.__ModuleLoader__.load({
               h('tr', null,
                 h('td', { style: S.th }, '账号数'),
                 h('td', { style: S.td }, String(Array.isArray(state.accounts) ? state.accounts.length : 0)))))),
+
+        // ── 站点信息 ───────────────────────────────────────────
+        h('div', { style: { ...S.summary, fontSize: 11 } },
+          h('span', null, `站点 ${state.site.baseUrl}`),
+          state.site.version !== '' ? h('span', null, `· 版本 ${state.site.version}`) : null,
+          h('span', null, `· 余额按 ${state.site.quotaPerUnit} quota = 1 美元换算`)),
+
         accountModal !== null
           ? h('div', {
             style: S.modalOverlay,
@@ -2076,7 +2048,9 @@ window.__ModuleLoader__.load({
               accountModal.justAdded === true
                 ? h(Notice, null, '账号已保存到账号池。可以继续获取、填写或验证模型 Key，完成后关闭弹窗即可。')
                 : null,
-              h('label', { style: S.label }, '用户名',
+              // S.label 的 flex 是给 S.row 里的横向并排用的（180px 是宽度）；
+              // 直接放在列方向的 modal 里，flex-basis 会变成高度，输入框下面撑出一大块空白。
+              h('label', { style: { ...S.label, flex: '0 0 auto' } }, '用户名',
                 h('input', {
                   style: S.input,
                   value: modalUsername,
@@ -2086,7 +2060,7 @@ window.__ModuleLoader__.load({
                   disabled: busy !== '',
                   onChange: (event) => setModalUsername(event.target.value),
                 })),
-              h('label', { style: S.label }, accountModal.mode === 'edit' ? '新密码（留空不改）' : '密码',
+              h('label', { style: { ...S.label, flex: '0 0 auto' } }, accountModal.mode === 'edit' ? '新密码（留空不改）' : '密码',
                 h('input', {
                   style: S.input,
                   type: 'password',
@@ -2112,7 +2086,7 @@ window.__ModuleLoader__.load({
                       ? h('span', { style: { ...S.sectionHint, margin: 0 } }, `手动填写 · 更新于 ${relativeTime(modalAccount.apiKey.at)}`)
                       : null),
                 h('p', { style: { ...S.sectionHint, margin: 0 } },
-                  '每个账号各自保存一个 Key，只有设为当前账号时才会用于模型调用。可自动获取（用这个账号登录站点，在「令牌」页复用或创建名为 ',
+                  '每个账号各自保存一个 Key，模型请求实际用哪一把由账号池的「模型 Key 取值方式」决定（手动 / 轮询 / 固定账号）。可自动获取（用这个账号登录站点，在「令牌」页复用或创建名为 ',
                   h('code', { style: S.mono }, state.autoTokenName ?? 'dsh-connect-agentrouter'),
                   ' 的令牌），也可以手动粘贴兜底。'),
                 accountModal.mode === 'add'
@@ -2239,8 +2213,8 @@ window.__ModuleLoader__.load({
       else if (loggedIn) parts.push('今日已登录（未确认到账）')
       else parts.push('今日未签到')
       if (poolCount > 1) parts.push(`${poolCount} 个账号`)
-      // 账号有了但模型 Key 没有：模型调用会全部失败，值得在卡片上提示一句。
-      if (accountSet && !keySet) parts.push('模型 Key 待获取')
+      // 账号有了但按当前取值方式选不出 Key：下一次模型调用会失败，值得在卡片上提示一句。
+      if (accountSet && !keySet) parts.push('下次模型请求暂无可用 Key')
       if (state.balance !== null && state.balance?.unknown !== true) parts.push(`余额 ${formatBalance(state.balance)}`)
       if (state.models.length > 0) parts.push(`${state.models.length} 个模型`)
       // 模型挂了是会被用户立刻感知的事，摘要里值得占一格。
@@ -2265,8 +2239,8 @@ window.__ModuleLoader__.load({
           key: PACKAGE_NAME,
         }, (owner = {}) => (owner.view === 'summary' ? h(Summary) : h(Panel))))
 
-        // 「设置 → AgentRouter」独立一页：账号池、模型 Key、模型供应商、
-        // 刷新节奏与开关都在这里。插件页只留状态与日常动作。
+        // 「设置 → AgentRouter」独立一页：账号池（含模型 Key 取值方式）、
+        // 模型供应商与状态、签到历史、刷新节奏与开关都在这里。插件详情页只留指引。
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'agentrouter',

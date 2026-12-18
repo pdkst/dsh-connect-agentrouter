@@ -18,7 +18,7 @@ import { createRequire } from 'node:module'
 import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
-import { REASONING_EFFORT_LEVELS, USER_AGENT_PRESETS } from '../lib/config.js'
+import { CONTEXT_WINDOW_OPTIONS, REASONING_EFFORT_LEVELS, USER_AGENT_PRESETS } from '../lib/config.js'
 
 /** 找一个含 react + react-dom + jsdom 的 node_modules 根。 */
 function findReactRoot() {
@@ -134,14 +134,18 @@ const FULL_STATE = {
   ],
   settings: {
     balanceRefreshMinutes: 3,
-    modelRefreshHours: 5,
+    modelRefreshMinutes: 300,
     userAgent: 'claude-code',
     customUserAgent: '',
     reasoningEffort: '',
+    contextWindow: 1000000,
+    keyStrategy: 'manual',
+    keyAccountId: '',
   },
   userAgentPresets: USER_AGENT_PRESETS.map(preset => ({ id: preset.id, label: preset.label })),
   reasoningEffortLevels: REASONING_EFFORT_LEVELS,
-  modelRefresh: { hours: 5, lastAt: new Date().toISOString(), nextAt: new Date().toISOString() },
+  contextWindowOptions: CONTEXT_WINDOW_OPTIONS,
+  modelRefresh: { minutes: 300, lastAt: new Date().toISOString(), nextAt: new Date().toISOString() },
   modelStatusRefresh: {
     intervalMinutes: 5,
     lastAt: new Date().toISOString(),
@@ -157,6 +161,14 @@ const FULL_STATE = {
     foreign: false,
   },
   apiKeyAuto: { available: true, reason: '' },
+  keyRouting: {
+    strategy: 'manual',
+    fixedAccountId: null,
+    fallback: null,
+    eligible: [{ id: 'acc-1', username: 'demo@example.com' }],
+    selectedAccountId: 'acc-1',
+    lastAccountId: null,
+  },
   keySync: null,
   autoTokenName: 'dsh-connect-agentrouter',
   lastResult: {
@@ -445,6 +457,41 @@ globalThis.fetch = async (url, init) => {
   if (body.method === 'saveApiKey') {
     return { ok: true, status: 200, json: async () => ({ ok: true, result: { saved: true } }) }
   }
+  if (body.method === 'saveSettings' && body.params?.keyStrategy !== undefined) {
+    const nextStrategy = body.params.keyStrategy
+    const nextFixed = nextStrategy === 'fixed' ? (body.params.keyAccountId ?? '') : ''
+    const eligible = stateForFetch.keyRouting?.eligible ?? []
+    stateForFetch = {
+      ...stateForFetch,
+      settings: {
+        ...stateForFetch.settings,
+        keyStrategy: nextStrategy,
+        keyAccountId: nextFixed,
+      },
+      keyRouting: {
+        ...stateForFetch.keyRouting,
+        strategy: nextStrategy,
+        fixedAccountId: nextFixed === '' ? null : nextFixed,
+        fallback: null,
+        selectedAccountId: nextStrategy === 'fixed'
+          ? (nextFixed === '' ? null : nextFixed)
+          : (eligible[0]?.id ?? null),
+      },
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, result: { settings: stateForFetch.settings } }) }
+  }
+  if (body.method === 'testSiteConfig') {
+    const params = body.params ?? {}
+    const ua = params.userAgent === 'custom' ? params.customUserAgent : params.userAgent
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        result: { ok: true, message: '模型列表读取成功', userAgent: ua, accountId: 'acc-1' },
+      }),
+    }
+  }
   return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }) }
 }
 dom.window.fetch = globalThis.fetch
@@ -655,12 +702,12 @@ for (const [label, state] of Object.entries(STATES)) {
     if (text.includes('正在读取')) throw new Error('summary 停在加载态，effect 没跑完')
     if (text.trim() === '') throw new Error('summary 是空的')
   })
-  await check(`page：${label}`, async () => {
+  await check(`插件详情页：${label}`, async () => {
     const view = await mount(React.createElement(View, { view: 'page' }))
     const text = view.text()
     view.unmount()
     if (text.includes('正在读取状态')) throw new Error('page 停在加载态')
-    if (!text.includes('账号池')) throw new Error('page 缺少账号区')
+    if (!text.includes('设置 → AgentRouter')) throw new Error('page 缺少设置页指引')
   })
 }
 
@@ -670,41 +717,45 @@ stateForFetch = FULL_STATE
 const page = await mount(React.createElement(View, { view: 'page' }))
 const pageText = page.text()
 const pageHtml = page.html()
+// 今日签到、模型 Key、模型状态与签到历史搬到了设置页：内容断言改在设置页上做。
+let settings = await mount(React.createElement(SettingsView))
+const settingsText = settings.text()
+const settingsHtml = settings.html()
 
 await check('显示「今日已签到」', () => {
-  if (!pageText.includes('今日已签到')) throw new Error('缺少签到状态')
+  if (!settingsText.includes('今日已签到')) throw new Error('缺少签到状态')
 })
 await check('显示余额 $1.2345', () => {
-  if (!pageText.includes('$1.2345')) throw new Error('缺少余额')
+  if (!settingsText.includes('$1.2345')) throw new Error('缺少余额')
 })
 await check('显示供应商 id', () => {
-  if (!pageText.includes('agentrouter')) throw new Error('缺少 provider id')
+  if (!settingsText.includes('agentrouter')) throw new Error('缺少 provider id')
 })
 await check('显示签到历史入口', () => {
-  if (!pageText.includes('签到历史')) throw new Error('缺少历史区')
+  if (!settingsText.includes('签到历史')) throw new Error('缺少历史区')
 })
 await check('显示模型状态区块', () => {
-  if (!pageText.includes('模型状态')) throw new Error('缺少模型状态区')
-  if (!pageText.includes('98.76%') || !pageText.includes('1 / 2')) throw new Error('缺少可用率 / 可用模型汇总')
-  if (!pageText.includes('数据更新于')) throw new Error('缺少数据更新时间')
+  if (!settingsText.includes('模型状态')) throw new Error('缺少模型状态区')
+  if (!settingsText.includes('98.76%') || !settingsText.includes('1 / 2')) throw new Error('缺少可用率 / 可用模型汇总')
+  if (!settingsText.includes('数据更新于')) throw new Error('缺少数据更新时间')
 })
 await check('模型状态显示每个模型的等级与延迟', () => {
-  if (!pageText.includes('99.90%') || !pageText.includes('1800 ms')) throw new Error('缺少可用率或首字延迟')
-  if (!pageText.includes('不可用')) throw new Error('缺少 down 模型的「不可用」徽标')
-  if (!pageText.includes('最近有效心跳：完全不可用')) throw new Error('最后一格为灰时没有回退到前一个非灰心跳')
-  if (!pageText.includes('最近有效心跳：可用')) throw new Error('缺少正常模型的有效心跳提示')
-  if (!pageText.includes('每 5 分钟自动刷新')) throw new Error('缺少模型状态自动刷新间隔')
-  if (!pageText.includes('1200 ms')) throw new Error('缺少平均延迟')
+  if (!settingsText.includes('99.90%') || !settingsText.includes('1800 ms')) throw new Error('缺少可用率或首字延迟')
+  if (!settingsText.includes('不可用')) throw new Error('缺少 down 模型的「不可用」徽标')
+  if (!settingsText.includes('最近有效心跳：完全不可用')) throw new Error('最后一格为灰时没有回退到前一个非灰心跳')
+  if (!settingsText.includes('最近有效心跳：可用')) throw new Error('缺少正常模型的有效心跳提示')
+  if (!settingsText.includes('每 5 分钟自动刷新')) throw new Error('缺少模型状态自动刷新间隔')
+  if (!settingsText.includes('1200 ms')) throw new Error('缺少平均延迟')
 })
 await check('心跳格子带时间与等级提示', () => {
-  const cells = [...page.container.querySelectorAll('span[title]')].map(node => node.getAttribute('title'))
+  const cells = [...settings.container.querySelectorAll('span[title]')].map(node => node.getAttribute('title'))
   if (!cells.some(title => title.includes('可用'))) throw new Error('心跳格子没有等级提示')
   if (!cells.some(title => title.includes('06:13:20'))) throw new Error(`心跳时间不对：${cells.slice(0, 3).join(' | ')}`)
-  const bars = page.container.querySelectorAll('span[title]')
+  const bars = settings.container.querySelectorAll('span[title]')
   if (bars.length < 5) throw new Error('心跳格子数量不足')
 })
 await check('页面不含 undefined / [object Object]', () => {
-  if (pageText.includes('undefined') || pageText.includes('[object Object]')) {
+  if (settingsText.includes('undefined') || settingsText.includes('[object Object]')) {
     throw new Error('渲染结果里有 undefined 或 [object Object]')
   }
 })
@@ -714,28 +765,100 @@ await check('插件页不再放配置表单，指向设置页', () => {
   const forbidden = ['添加账号', '保存设置', '同步模型列表', '查看模型列表', '高级信息', '设为当前', '编辑', '删除', '验证连通性', '重新自动获取']
   const hit = forbidden.find(label => labels.some(text => text.includes(label)))
   if (hit !== undefined) throw new Error(`插件页里还有配置入口：${hit}`)
+  if (labels.length !== 0) throw new Error(`插件页还有操作按钮：${labels.join(', ')}`)
   if (!pageText.includes('设置 → AgentRouter')) throw new Error('插件页没有指向设置页')
+})
+await check('插件详情页不再展示签到、模型状态与历史数据', () => {
+  for (const marker of ['今日已签到', '$1.2345', '98.76%', '签到成功，额度已到账']) {
+    if (pageText.includes(marker)) throw new Error(`插件详情页还残留状态数据：${marker}`)
+  }
 })
 
 // ── 模型 Key 区（自动获取这条链路） ─────────────────────────────
 await check('显示「账号池」与「模型 Key」两个分区', () => {
-  if (!pageText.includes('账号池') || !pageText.includes('模型 Key')) {
+  if (!settingsText.includes('账号池') || !settingsText.includes('模型 Key')) {
     throw new Error('缺少账号区或 Key 区标题')
   }
 })
 await check('Key 区标注来源为自动获取', () => {
-  if (!pageText.includes('自动获取 sk-abcd…mnop')) {
+  if (!settingsText.includes('自动获取 sk-abcd…mnop')) {
     throw new Error('Key 来源或掩码没显示')
   }
+})
+await check('模型 Key 取值方式放在账号池里，默认手动并提供三种选项', () => {
+  const strategySelect = [...settings.container.querySelectorAll('select')]
+    .find(node => [...node.options].some(option => option.value === 'round-robin'))
+  if (strategySelect === undefined) throw new Error('没有模型 Key 取值方式选择器')
+  if (strategySelect.value !== 'manual') throw new Error(`取值方式默认值 ${strategySelect.value}`)
+  const labels = [...strategySelect.options].map(option => option.textContent ?? '')
+  for (const label of ['手动（当前账号）', '轮询（每次请求换账号）', '固定账号']) {
+    if (!labels.some(text => text.includes(label))) throw new Error(`缺少取值方式「${label}」：${labels.join(' / ')}`)
+  }
+  if (!settingsText.includes('每次模型请求从账号池怎么取 Key')) throw new Error('账号池里没有取值方式说明')
+  if (!settingsText.includes('下次用：demo@example.com')) throw new Error('没有显示下次模型请求会用的账号')
+  if (!settingsText.includes('模型供应商与状态')) throw new Error('模型供应商与状态没有合并成一个分区')
+  if (settingsText.includes('AgentRouter 设置')) throw new Error('设置页顶部仍有旧 hero')
+})
+await check('切换取值方式立即调 saveSettings，固定账号可单独选择', async () => {
+  const findStrategy = () => [...settings.container.querySelectorAll('select')]
+    .find(node => [...node.options].some(option => option.value === 'round-robin'))
+  rpcCalls.length = 0
+  setSelectValue(findStrategy(), 'round-robin')
+  await settle()
+  let call = rpcCalls.find(entry => entry.method === 'saveSettings')
+  if (call?.params?.keyStrategy !== 'round-robin' || call?.params?.keyAccountId !== '') {
+    throw new Error(`切到轮询的参数：${JSON.stringify(call?.params)}`)
+  }
+  if (findStrategy().value !== 'round-robin') throw new Error('切到轮询后下拉值没更新')
+  if (!settings.text().includes('每次模型请求按账号池顺序使用下一把有 Key 的 Key')) {
+    throw new Error('没有显示轮询策略说明')
+  }
+
+  rpcCalls.length = 0
+  setSelectValue(findStrategy(), 'fixed')
+  await settle()
+  call = rpcCalls.find(entry => entry.method === 'saveSettings')
+  if (call?.params?.keyStrategy !== 'fixed' || call?.params?.keyAccountId !== 'acc-1') {
+    throw new Error(`切到固定账号的参数：${JSON.stringify(call?.params)}`)
+  }
+  const fixedSelect = [...settings.container.querySelectorAll('select')]
+    .find(node => [...node.options].some(option => option.value === 'acc-2'))
+  if (fixedSelect === undefined) throw new Error('固定账号下拉没有出现')
+  if (![...fixedSelect.options].some(option => (option.textContent ?? '').includes('pool2@example.com（未配置 Key）'))) {
+    throw new Error('固定账号下拉没有标明未配置 Key 的账号')
+  }
+
+  rpcCalls.length = 0
+  setSelectValue(fixedSelect, 'acc-2')
+  await settle()
+  call = rpcCalls.find(entry => entry.method === 'saveSettings')
+  if (call?.params?.keyStrategy !== 'fixed' || call?.params?.keyAccountId !== 'acc-2') {
+    throw new Error(`改固定账号的参数：${JSON.stringify(call?.params)}`)
+  }
+  const fixedAfter = [...settings.container.querySelectorAll('select')]
+    .find(node => [...node.options].some(option => option.value === 'acc-2'))
+  if (fixedAfter?.value !== 'acc-2') throw new Error('固定账号下拉没有切到 acc-2')
+
+  rpcCalls.length = 0
+  setSelectValue(findStrategy(), 'manual')
+  await settle()
+  call = rpcCalls.find(entry => entry.method === 'saveSettings')
+  if (call?.params?.keyStrategy !== 'manual' || call?.params?.keyAccountId !== '') {
+    throw new Error(`切回手动的参数：${JSON.stringify(call?.params)}`)
+  }
+  if (findStrategy().value !== 'manual') throw new Error('切回手动后下拉值没更新')
+  if (!settings.text().includes('每次模型请求使用「当前账号」的模型 Key')) {
+    throw new Error('没有显示手动策略说明')
+  }
+  rpcCalls.length = 0
+  stateForFetch = FULL_STATE
+  await settle()
 })
 
 // ── 设置页（settings.section） ─────────────────────────────────
 console.log('\n[4c] 设置页')
-stateForFetch = FULL_STATE
-const settings = await mount(React.createElement(SettingsView))
-const settingsText = settings.text()
-await check('设置页承载账号池、模型供应商与全部配置区', () => {
-  for (const label of ['① 账号池', '模型供应商', '模型请求与刷新', '开关', '当前配置']) {
+await check('设置页承载签到、账号池、模型状态、历史与全部配置区', () => {
+  for (const label of ['① 账号池', '模型状态', '签到历史', '模型供应商', '模型请求与刷新', '开关', '当前配置']) {
     if (!settingsText.includes(label)) throw new Error(`缺少「${label}」`)
   }
   if (settingsText.includes('② 模型 Key')) throw new Error('设置页还残留旧的全局 Key 分区')
@@ -774,6 +897,13 @@ await check('Key 的配置与获取入口都在账号编辑弹窗里', async () 
     if (input.value !== '') throw new Error(`密码或 Key 输入框预填了值：${input.value}`)
   }
   if (dialog.querySelector('input[placeholder="sk-abcd…mnop"]') === null) throw new Error('缺少 Key 输入框')
+  // 弹窗是列方向 flex，直接子 label 如果还带着 S.row 里的 flex-basis: 180px，
+  // 这个 180px 会变成高度——用户名、密码输入框下面各多出一大块空白。
+  for (const label of dialog.querySelectorAll(':scope > label')) {
+    if (label.style.flexGrow === '1' || label.style.flexBasis === '180px') {
+      throw new Error(`弹窗直接子 label 的 row flex 没复位，会撑出空白：${label.textContent}`)
+    }
+  }
   const close = dialog.querySelector('[aria-label="关闭"]')
   if (close === null) throw new Error('编辑弹窗没有关闭按钮')
   close.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
@@ -785,14 +915,14 @@ await check('设置页显示令牌名', () => {
 })
 await check('设置页显示刷新节奏与开关', () => {
   const text = settings.text()
-  for (const label of ['AgentRouter 设置', '模型请求与刷新', '余额刷新间隔', '模型目录刷新间隔', '每天自动签到', '启用模型供应商']) {
+  for (const label of ['模型请求与刷新', '余额刷新间隔', '模型目录刷新间隔', '上下文窗口', '每天自动签到', '启用模型供应商']) {
     if (!text.includes(label)) throw new Error(`缺少「${label}」`)
   }
 })
 await check('设置页默认值来自 state.settings', () => {
   const numbers = [...settings.container.querySelectorAll('input[type="number"]')]
   if (numbers.length !== 2) throw new Error(`number 输入框 ${numbers.length} 个`)
-  if (numbers[0].value !== '3' || numbers[1].value !== '5') {
+  if (numbers[0].value !== '3' || numbers[1].value !== '300') {
     throw new Error(`默认为 ${numbers.map(node => node.value).join(' / ')}`)
   }
   const selects = [...settings.container.querySelectorAll('select')]
@@ -811,12 +941,34 @@ await check('设置页默认值来自 state.settings', () => {
   if (![...effort.options].some(option => option.textContent.includes('不设置默认'))) {
     throw new Error('思考等级缺少「不设置默认」选项')
   }
+  const contextWindow = selects.find(node => [...node.options].some(option => option.value === '1000000'))
+  if (contextWindow === undefined) throw new Error('没有上下文窗口选择器')
+  if (contextWindow.value !== '1000000') throw new Error(`上下文窗口默认值 ${contextWindow.value}`)
+  const contextValues = [...contextWindow.options].map(option => option.value)
+  if (contextValues.join() !== CONTEXT_WINDOW_OPTIONS.map(String).join()) {
+    throw new Error(`上下文窗口选项 ${contextValues.join(' / ')}`)
+  }
+  if (![...contextWindow.options].some(option => option.textContent.includes('1M') && option.textContent.includes('1,000,000 tokens'))) {
+    throw new Error('上下文窗口缺少 1M 的明确文案')
+  }
 })
 await check('未修改时保存按钮禁用', () => {
   const save = [...settings.container.querySelectorAll('button')]
     .find(button => (button.textContent ?? '').includes('保存设置'))
   if (save === undefined) throw new Error('没有保存按钮')
   if (save.disabled !== true) throw new Error('保存按钮没禁用')
+})
+await check('主按钮文字跟随主题前景色（暗色下不能和浅色底糊在一起）', () => {
+  const save = [...settings.container.querySelectorAll('button')]
+    .find(button => (button.textContent ?? '').includes('保存设置'))
+  if (save === undefined) throw new Error('没有保存按钮')
+  // jsdom 的 cssstyle 不认 var()，style.color / style 属性都会把它丢掉；
+  // 从 React 记在 DOM 节点上的 props 里读组件实际传下去的样式值。
+  const propsKey = Object.keys(save).find(key => key.startsWith('__reactProps$'))
+  const color = propsKey === undefined ? undefined : save[propsKey]?.style?.color
+  if (color !== 'var(--dsw-alias-label-primary-foreground)') {
+    throw new Error(`保存按钮前景色为 ${color}，应使用主题的 label-primary-foreground`)
+  }
 })
 await check('改间隔后保存发出 saveSettings', async () => {
   const numbers = [...settings.container.querySelectorAll('input[type="number"]')]
@@ -827,11 +979,14 @@ await check('改间隔后保存发出 saveSettings', async () => {
   await clickButton(settings.container, '保存设置')
   const call = rpcCalls.find(entry => entry.method === 'saveSettings')
   if (call === undefined) throw new Error(`没有发出 saveSettings：${rpcCalls.map(c => c.method).join(',')}`)
-  if (call.params?.balanceRefreshMinutes !== 5 || call.params?.modelRefreshHours !== 12) {
+  if (call.params?.balanceRefreshMinutes !== 5 || call.params?.modelRefreshMinutes !== 12) {
     throw new Error(`参数为 ${JSON.stringify(call.params)}`)
   }
   if (call.params?.userAgent !== 'claude-code' || call.params?.customUserAgent !== '' || call.params?.reasoningEffort !== '') {
     throw new Error(`请求 UA / 思考等级没有随设置一起保存：${JSON.stringify(call.params)}`)
+  }
+  if (call.params?.contextWindow !== 1000000) {
+    throw new Error(`上下文窗口没有随设置一起保存：${JSON.stringify(call.params)}`)
   }
 })
 await check('可保存自定义 UA 与默认思考等级', async () => {
@@ -848,6 +1003,11 @@ await check('可保存自定义 UA 与默认思考等级', async () => {
     .find(node => [...node.options].some(option => option.value === 'xhigh'))
   setSelectValue(effortSelect, 'xhigh')
   await settle()
+  const contextWindowSelect = [...settings.container.querySelectorAll('select')]
+    .find(node => [...node.options].some(option => option.value === '1000000'))
+  if (contextWindowSelect === undefined) throw new Error('没有上下文窗口选择器')
+  setSelectValue(contextWindowSelect, '512000')
+  await settle()
   rpcCalls.length = 0
   await clickButton(settings.container, '保存设置')
   const call = rpcCalls.find(entry => entry.method === 'saveSettings')
@@ -855,16 +1015,65 @@ await check('可保存自定义 UA 与默认思考等级', async () => {
   if (call.params?.userAgent !== 'custom' || call.params?.customUserAgent !== 'VendorTest/1.0 (+https://example.com)' || call.params?.reasoningEffort !== 'xhigh') {
     throw new Error(`参数为 ${JSON.stringify(call.params)}`)
   }
+  if (call.params?.contextWindow !== 512000) {
+    throw new Error(`上下文窗口参数为 ${call.params?.contextWindow}`)
+  }
+  if (!settings.text().includes('上下文窗口（512K）已生效')) {
+    throw new Error('保存后没有提示上下文窗口已生效')
+  }
 })
-await check('选 DeepSeek Harness 直连时提示必须实测 UA', async () => {
+await check('放弃修改恢复已保存的上下文窗口与其他设置', async () => {
+  const contextWindowSelect = [...settings.container.querySelectorAll('select')]
+    .find(node => [...node.options].some(option => option.value === '1000000'))
+  setSelectValue(contextWindowSelect, '256000')
+  await settle()
+  if (!settings.text().includes('有未保存的修改')) throw new Error('修改上下文窗口后没有标记未保存')
+  await clickButton(settings.container, '放弃修改')
+  const after = [...settings.container.querySelectorAll('select')]
+    .find(node => [...node.options].some(option => option.value === '1000000'))
+  if (after.value !== '1000000') throw new Error(`放弃修改后上下文窗口为 ${after.value}`)
+  const uaAfter = [...settings.container.querySelectorAll('select')]
+    .find(node => [...node.options].some(option => option.value === 'custom'))
+  if (uaAfter.value !== 'claude-code') throw new Error(`放弃修改后 UA 为 ${uaAfter.value}`)
+  if (settings.text().includes('有未保存的修改')) throw new Error('放弃修改后仍标记未保存')
+})
+await check('选 DeepSeek Harness 时说明仍经回环转发并透传 DSH UA', async () => {
   const uaSelect = [...settings.container.querySelectorAll('select')]
     .find(node => [...node.options].some(option => option.value === 'deepseek-harness'))
   if (uaSelect === undefined) throw new Error('UA 预设里没有 DeepSeek Harness')
   setSelectValue(uaSelect, 'deepseek-harness')
   await settle()
   const text = settings.text()
-  if (!text.includes('直连需实测')) throw new Error('没有直连 UA 风险提示')
-  if (!text.includes('unauthorized client detected')) throw new Error('没有说明被拒时怎么办')
+  if (!text.includes('仍会经过本机回环转发')) throw new Error('没有说明仍走本机回环转发')
+  if (!text.includes('原样透传 DSH 发来的 User-Agent')) throw new Error('没有说明透传 DSH 自身 UA')
+  if (!text.includes('测试站点放行')) throw new Error('没有提示可先测试站点放行')
+})
+await check('测试站点放行使用表单 UA 草稿，且不保存设置', async () => {
+  rpcCalls.length = 0
+  const uaSelect = [...settings.container.querySelectorAll('select')]
+    .find(node => [...node.options].some(option => option.value === 'custom'))
+  if (uaSelect === undefined) throw new Error('没有 UA 选择器')
+  setSelectValue(uaSelect, 'custom')
+  await settle()
+  const customInput = settings.container.querySelector('input[placeholder="填写站点允许的客户端标识"]')
+  if (customInput === null) throw new Error('选自定义 UA 后没有出现输入框')
+  setInputValue(customInput, 'SiteProbe/1.0')
+  await settle()
+  rpcCalls.length = 0
+  await clickButton(settings.container, '测试站点放行')
+  const call = rpcCalls.find(entry => entry.method === 'testSiteConfig')
+  if (call === undefined) throw new Error(`没有发出 testSiteConfig：${rpcCalls.map(c => c.method).join(', ')}`)
+  if (call.params?.userAgent !== 'custom' || call.params?.customUserAgent !== 'SiteProbe/1.0') {
+    throw new Error(`测试站点放行参数：${JSON.stringify(call.params)}`)
+  }
+  if (rpcCalls.some(entry => entry.method === 'saveSettings')) throw new Error('测试站点放行不应保存设置')
+  const text = settings.text()
+  if (!text.includes('站点允许这个 User-Agent')) throw new Error('没有展示放行结果')
+  if (!text.includes('测试用的 User-Agent：SiteProbe/1.0')) throw new Error('结果里没有回显测试用的 UA')
+  if (!text.includes('「demo@example.com」的 Key')) throw new Error('结果里没有回显测试使用的账号')
+  if (stateForFetch.settings.userAgent !== 'claude-code' || stateForFetch.settings.customUserAgent !== '') {
+    throw new Error(`测试站点放行改动了已保存设置：${JSON.stringify(stateForFetch.settings)}`)
+  }
 })
 await check('设置页开关直接调用 RPC', async () => {
   rpcCalls.length = 0
@@ -891,6 +1100,29 @@ await check('设置页读取失败时给出可重试提示', async () => {
   if (!text.includes('读取插件状态失败')) throw new Error(`失败态文案：${text.slice(0, 120)}`)
 })
 settings.unmount()
+await check('非预设上下文窗口也会出现在下拉并保持选中', async () => {
+  stateForFetch = {
+    ...FULL_STATE,
+    settings: { ...FULL_STATE.settings, contextWindow: 400000 },
+  }
+  const view = await mount(React.createElement(SettingsView))
+  try {
+    const select = [...view.container.querySelectorAll('select')]
+      .find(node => [...node.options].some(option => option.value === '400000'))
+    if (select === undefined) throw new Error('自定义上下文窗口没有出现在下拉里')
+    if (select.value !== '400000') throw new Error(`自定义上下文窗口选中了 ${select.value}`)
+    const values = [...select.options].map(option => option.value)
+    if (values.join() !== '128000,200000,256000,400000,512000,1000000') {
+      throw new Error(`选项顺序或去重不对：${values.join(' / ')}`)
+    }
+    if (![...select.options].some(option => option.value === '400000' && option.textContent.includes('400K'))) {
+      throw new Error('自定义上下文窗口文案缺少 400K')
+    }
+  } finally {
+    view.unmount()
+    stateForFetch = FULL_STATE
+  }
+})
 
 
 // ── 关键分支：成功/失败语义不能混 ───────────────────────────────
@@ -898,7 +1130,7 @@ console.log('\n[4b] 成功与失败的语义')
 {
   // 「已登录但未到账」既不能显示成绿色成功，也不能显示成红色失败。
   stateForFetch = STATES['已登录但站点未确认到账']
-  const v = await mount(React.createElement(View, { view: 'page' }))
+  const v = await mount(React.createElement(SettingsView))
   const text = v.text()
   v.unmount()
   await check('未确认到账时标题不说「额度已到账」', () => {
@@ -914,7 +1146,7 @@ await check('未确认到账时不报红色失败', () => {
 {
   // 余额读不到：显示「—」+ 说明，不能用 $0.0000 冒充站点余额。
   stateForFetch = STATES['余额读不到（站点未返回）']
-  const v = await mount(React.createElement(View, { view: 'page' }))
+  const v = await mount(React.createElement(SettingsView))
   const text = v.text()
   v.unmount()
   await check('余额未知时显示占位而不是 0', () => {
@@ -925,7 +1157,7 @@ await check('未确认到账时不报红色失败', () => {
 {
   // 「今天已经签过」是正常状态，不该出现「失败」字样。
   stateForFetch = STATES['今天已经签过（不该显示成失败）']
-  const v = await mount(React.createElement(View, { view: 'page' }))
+  const v = await mount(React.createElement(SettingsView))
   const text = v.text()
   v.unmount()
   await check('「今天已签过」不渲染成失败', () => {
@@ -991,50 +1223,52 @@ console.log('\n[5] 交互接线')
 // 前面的分支把 stateForFetch 换成了别的状态；面板每次动作后会重新拉 state，
 // 不重置的话这里的按钮文字会跟着上一个分支跑。
 stateForFetch = FULL_STATE
+// 上一块的设置页已经卸载，重新挂一个完整状态下的设置页来做动作断言。
+settings = await mount(React.createElement(SettingsView))
 
-// 插件页只留状态与日常动作：签到 / 刷新余额 / 模型状态 / 签到历史。
+// 设置页承载签到 / 刷新余额 / 模型状态 / 签到历史等日常动作。
 await check('点「立即签到」发出 checkInNow', async () => {
   rpcCalls.length = 0
-  await clickButton(page.container, '立即签到')
+  await clickButton(settings.container, '立即签到')
   if (!rpcCalls.some(c => c.method === 'checkInNow')) {
     throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
   }
 })
 await check('点「刷新状态」发出 refreshModelStatus', async () => {
   rpcCalls.length = 0
-  await clickButton(page.container, '刷新状态')
+  await clickButton(settings.container, '刷新状态')
   if (!rpcCalls.some(c => c.method === 'refreshModelStatus')) {
     throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
   }
 })
 await check('点「签到历史」展开历史', async () => {
-  await clickButton(page.container, '展开')
-  if (!page.text().includes('签到成功，额度已到账')) throw new Error('历史没展开')
+  await clickButton(settings.container, '展开')
+  if (!settings.text().includes('签到成功，额度已到账')) throw new Error('历史没展开')
 })
 await check('点「全部签到」发出 checkInAll', async () => {
   rpcCalls.length = 0
-  await clickButton(page.container, '全部签到')
+  await clickButton(settings.container, '全部签到')
   if (!rpcCalls.some(c => c.method === 'checkInAll')) {
     throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
   }
 })
 await check('点「全部刷新余额」发出 refreshBalance({ all: true })', async () => {
   rpcCalls.length = 0
-  await clickButton(page.container, '全部刷新余额')
+  await clickButton(settings.container, '全部刷新余额')
   const call = rpcCalls.find(c => c.method === 'refreshBalance')
   if (call === undefined) throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
   if (call.params?.all !== true) throw new Error(`params = ${JSON.stringify(call.params)}`)
 })
 await check('点「立即签到」带上账号 id', async () => {
   rpcCalls.length = 0
-  await clickButton(page.container, '立即签到')
+  await clickButton(settings.container, '立即签到')
   const call = rpcCalls.find(c => c.method === 'checkInNow')
   if (call === undefined) throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
   if (call.params?.accountId !== 'acc-1') throw new Error(`params = ${JSON.stringify(call.params)}`)
 })
 await check('单账号「刷新余额」发出 refreshBalance({ accountId })', async () => {
   rpcCalls.length = 0
-  await clickExact(page.container, '刷新余额')
+  await clickExact(settings.container, '刷新余额')
   const call = rpcCalls.find(c => c.method === 'refreshBalance')
   if (call === undefined) throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
   if (call.params?.accountId !== 'acc-1') throw new Error(`params = ${JSON.stringify(call.params)}`)
@@ -1262,6 +1496,7 @@ await check('删除账号需要二次确认，确认后发出 clearAccount', asy
   if (call.params?.id !== 'acc-1') throw new Error(`params = ${JSON.stringify(call.params)}`)
 })
 settings2.unmount()
+settings.unmount()
 page.unmount()
 
 // 余额自动刷新：进入面板刷一次，之后按设置里的间隔重复；离开面板就停。
@@ -1282,10 +1517,10 @@ await check('面板打开时立刻刷新一次余额，并按设置的间隔开�
   try {
     stateForFetch = FULL_STATE
     rpcCalls.length = 0
-    const view = await mount(React.createElement(View, { view: 'page' }))
+    const view = await mount(React.createElement(SettingsView))
     const call = rpcCalls.find(entry => entry.method === 'refreshBalance')
     if (call === undefined || call.params?.all !== true) {
-      throw new Error(`进入面板没有立即刷新余额：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
+      throw new Error(`进入设置页没有立即刷新余额：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
     }
     const timers = [...intervals.values()].filter(timer => timer.ms === 180000)
     if (timers.length !== 1) throw new Error(`180000ms 的定时器有 ${timers.length} 个`)
@@ -1312,29 +1547,29 @@ await check('模型不可用时摘要也会提示', () => {
   const text = summary.text()
   if (!text.includes('1 个模型不可用')) throw new Error(`summary = ${text}`)
 })
-await check('summary 提示「模型 Key 待获取」', async () => {
+await check('summary 提示下次模型请求暂无可用 Key', async () => {
   stateForFetch = { ...FULL_STATE, apiKey: null }
   const v = await mount(React.createElement(View, { view: 'summary' }))
   const text = v.text()
   v.unmount()
   stateForFetch = FULL_STATE
-  if (!text.includes('模型 Key 待获取')) throw new Error(`summary = ${text}`)
+  if (!text.includes('下次模型请求暂无可用 Key')) throw new Error(`summary = ${text}`)
 })
-await check('summary 明显短于 page', () => {
-  if (summary.text().length > pageText.length / 4) {
-    throw new Error(`summary ${summary.text().length} 字符 vs page ${pageText.length}，说明它渲染了整个面板`)
+await check('summary 明显短于设置页', () => {
+  if (summary.text().length > settingsText.length / 4) {
+    throw new Error(`summary ${summary.text().length} 字符 vs 设置页 ${settingsText.length}，说明它渲染了整个设置页`)
   }
 })
 summary.unmount()
 
 // ── 错误与回退 ─────────────────────────────────────────────────
 console.log('\n[7] 错误与回退')
-await check('RPC 失败时 page 显示错误提示', async () => {
+await check('RPC 失败时设置页显示错误提示', async () => {
   failMode = 'rpc'
   stateForFetch = FULL_STATE
   // 面板首屏拉 state 成功；这里让后续动作失败，验证 actionError 分支。
   failMode = null
-  const view = await mount(React.createElement(View, { view: 'page' }))
+  const view = await mount(React.createElement(SettingsView))
   failMode = 'rpc'
   await clickButton(view.container, '立即签到')
   const text = view.text()
@@ -1342,9 +1577,9 @@ await check('RPC 失败时 page 显示错误提示', async () => {
   failMode = null
   if (!text.includes('模拟失败')) throw new Error('动作失败后没有提示')
 })
-await check('state 拉取失败时 page 给出可重试提示', async () => {
+await check('state 拉取失败时设置页给出可重试提示', async () => {
   failMode = 'network'
-  const view = await mount(React.createElement(View, { view: 'page' }))
+  const view = await mount(React.createElement(SettingsView))
   const text = view.text()
   view.unmount()
   failMode = null
@@ -1360,12 +1595,12 @@ await check('summary 在 RPC 失败时给出提示', async () => {
   failMode = null
   if (!text.includes('无法读取状态')) throw new Error(`summary = ${text}`)
 })
-await check('view 缺失时渲染面板', async () => {
+await check('view 缺失时仍渲染插件详情指引', async () => {
   stateForFetch = FULL_STATE
   const view = await mount(React.createElement(View, {}))
   const text = view.text()
   view.unmount()
-  if (!text.includes('账号池')) throw new Error('view 缺失时没有渲染面板')
+  if (!text.includes('设置 → AgentRouter')) throw new Error('view 缺失时没有渲染插件详情指引')
 })
 
 // ── 模型切换菜单的「最新心跳」 ─────────────────────────────────
