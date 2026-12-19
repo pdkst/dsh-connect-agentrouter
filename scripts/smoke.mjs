@@ -114,6 +114,10 @@ console.log('\n[1] 配置归一化')
   check('旧版按小时的模型目录刷新间隔换算为分钟', modelMinutesLegacy.modelRefreshMinutes === 120, modelMinutesLegacy.modelRefreshMinutes)
   const modelMinutesPreferred = normalizeConfig({ modelRefreshHours: 2, modelRefreshMinutes: 45 })
   check('模型目录刷新新字段优先于旧字段', modelMinutesPreferred.modelRefreshMinutes === 45, modelMinutesPreferred.modelRefreshMinutes)
+  const retryDefaults = normalizeConfig({})
+  check('失败自动重试默认 5 次', retryDefaults.retries === 5, retryDefaults.retries)
+  check('配置文件可设重试次数（含 0 = 不重试）', normalizeConfig({ retries: 2 }).retries === 2 && normalizeConfig({ retries: 0 }).retries === 0)
+  check('越界重试次数回落默认 5 次', normalizeConfig({ retries: -1 }).retries === 5 && normalizeConfig({ retries: 21 }).retries === 5 && normalizeConfig({ retries: 1.5 }).retries === 1)
   const baseSaved = normalizeConfig({ baseUrl: '  https://example.com/agentrouter/  ' })
   check('站点地址配置可归一化并保留子路径', baseSaved.baseUrl === 'https://example.com/agentrouter', baseSaved.baseUrl)
   const baseBad = normalizeConfig({ baseUrl: 'ftp://example.com' })
@@ -1022,6 +1026,27 @@ console.log('\n[11] 自动获取模型 Key')
     check('保存刷新节奏', savedSettings.settings.balanceRefreshMinutes === 5 && savedSettings.settings.modelRefreshMinutes === 12, savedSettings.settings)
     check('设置写进状态文件', service.store.state.settings.balanceRefreshMinutes === 5 && service.store.state.settings.modelRefreshMinutes === 12, service.store.state.settings)
     check('模型刷新定时器已重排', service.modelTimer !== undefined)
+
+    // 11k-1：失败自动重试次数可配置（0 = 不重试），保存后立即作用到转发端点
+    check('默认重试次数为 5', defaults.retries === 5, defaults)
+    const retrySaved = await service.saveSettings({ retries: 2 })
+    check('保存重试次数', retrySaved.settings.retries === 2 && service.config.retries === 2 && service.store.state.settings.retries === 2, { settings: retrySaved.settings, config: service.config.retries })
+    check('保存后转发端点立即改用新重试次数', service.proxy?.retries === 2, service.proxy?.retries)
+    const retryState = (await service.state()).provider.retry
+    check('state 高级信息同步重试次数与总尝试次数', retryState.retries === 2 && retryState.attempts === 3, retryState)
+    const retryZero = await service.saveSettings({ retries: 0 })
+    check('重试次数可为 0（不重试）', retryZero.settings.retries === 0 && service.proxy?.retries === 0 && service.store.state.settings.retries === 0, { settings: retryZero.settings, proxy: service.proxy?.retries })
+    check('不重试时总尝试 1 次', (await service.state()).provider.retry.attempts === 1)
+    let badRetryNegative = false
+    try { await service.saveSettings({ retries: -1 }) } catch (error) { badRetryNegative = /失败自动重试次数/.test(String(error?.message)) && /0–20/.test(String(error?.message)) }
+    check('负数重试次数被拒绝', badRetryNegative === true)
+    let badRetryHuge = false
+    try { await service.saveSettings({ retries: 21 }) } catch (error) { badRetryHuge = /失败自动重试次数/.test(String(error?.message)) && /0–20/.test(String(error?.message)) }
+    check('超过上限的重试次数被拒绝', badRetryHuge === true)
+    let badRetryFraction = false
+    try { await service.saveSettings({ retries: 1.5 }) } catch (error) { badRetryFraction = /整数/.test(String(error?.message)) }
+    check('非整数重试次数被拒绝', badRetryFraction === true)
+    check('非法重试次数不会改动已生效的值', service.config.retries === 0 && service.proxy?.retries === 0)
     let badSetting = false
     try { await service.saveSettings({ balanceRefreshMinutes: 0 }) } catch (error) { badSetting = /1–1440/.test(String(error?.message)) }
     check('非法刷新间隔被拒绝', badSetting === true)
@@ -1046,7 +1071,7 @@ console.log('\n[11] 自动获取模型 Key')
     const tunedProfile = providers.registrations.get('agentrouter')
     check('profile 带上默认思考等级', tunedProfile?.reasoning === 'xhigh', tunedProfile?.reasoning)
     check('profile 的模型声明可选思考等级', tunedProfile?.models?.every(model => model.reasoningEfforts?.off === null && model.reasoningEfforts?.xhigh === 'xhigh'), tunedProfile?.models?.[0]?.reasoningEfforts)
-    const resizedSettings = await service.saveSettings({ contextWindow: 512000 })
+    const resizedSettings = await service.saveSettings({ contextWindow: 512000, retries: 4 })
     check('保存上下文窗口', resizedSettings.settings.contextWindow === 512000, resizedSettings.settings)
     check('上下文窗口写进状态文件', service.store.state.settings.contextWindow === 512000, service.store.state.settings)
     const resizedProfile = providers.registrations.get('agentrouter')
@@ -1055,6 +1080,7 @@ console.log('\n[11] 自动获取模型 Key')
     await reloaded.store.load()
     reloaded.applySavedSettings()
     check('重启后读取保存的上下文窗口', reloaded.config.defaultContextWindow === 512000 && reloaded.effectiveSettings().contextWindow === 512000, { config: reloaded.config.defaultContextWindow, settings: reloaded.effectiveSettings().contextWindow })
+    check('重启后读取保存的重试次数', reloaded.config.retries === 4 && reloaded.effectiveSettings().retries === 4, { config: reloaded.config.retries, settings: reloaded.effectiveSettings().retries })
 
     let badUa = false
     try { await service.saveSettings({ userAgent: 'custom', customUserAgent: '   ' }) } catch (error) { badUa = /1–256/.test(String(error?.message)) }
@@ -1078,7 +1104,8 @@ console.log('\n[11] 自动获取模型 Key')
     const restoredProfile = providers.registrations.get('agentrouter')
     check('切回预设恢复本机 UA 与默认思考', service.proxy !== undefined && service.proxy.userAgent === 'claude-cli/2.0.1 (external, cli)' && !Object.hasOwn(restoredProfile ?? {}, 'reasoning'), restoredProfile?.baseURL)
 
-    await service.saveSettings({ balanceRefreshMinutes: 3, modelRefreshMinutes: 300, contextWindow: 1000000 })
+    await service.saveSettings({ balanceRefreshMinutes: 3, modelRefreshMinutes: 300, contextWindow: 1000000, retries: 5 })
+    check('恢复默认设置后转发端点重试次数也恢复为 5', service.proxy?.retries === 5 && (await service.state()).settings.retries === 5, service.proxy?.retries)
 
     const poolState = await service.state()
     check('state 带账号池', Array.isArray(poolState.accounts) && poolState.accounts.length === 2, poolState.accounts?.length)

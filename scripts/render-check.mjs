@@ -140,6 +140,7 @@ const FULL_STATE = {
     customUserAgent: '',
     reasoningEffort: '',
     contextWindow: 1000000,
+    retries: 5,
     keyStrategy: 'manual',
     keyAccountId: '',
   },
@@ -620,6 +621,14 @@ function checkboxByLabel(container, text, exact = false) {
   return box
 }
 
+/** 按 label 里的文字找数字输入框（设置页有多个 number 输入，按序号拿容易错位）。 */
+function numberInputByLabel(container, text) {
+  const label = [...container.querySelectorAll('label')].find(node => (node.textContent ?? '').includes(text))
+  const input = label?.querySelector('input[type="number"]')
+  if (input === undefined || input === null) throw new Error(`找不到数字输入框「${text}」`)
+  return input
+}
+
 /** 按精确文字点按钮（「刷新余额」不会被「全部刷新余额」抢走）。 */
 async function clickExact(container, label) {
   const buttons = [...container.querySelectorAll('button')]
@@ -628,6 +637,15 @@ async function clickExact(container, label) {
     throw new Error(`找不到按钮「${label}」，现有：${buttons.map(b => b.textContent).join(' / ')}`)
   }
   target.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+  await settle()
+}
+
+/** 切换设置页的分区 tab（账号池 / 模型 / 诊断）。 */
+async function switchTab(container, id) {
+  const tab = container.querySelector(`button[role="tab"][data-tab="${id}"]`)
+  if (tab === null) throw new Error(`找不到 tab「${id}」`)
+  if (tab.getAttribute('aria-selected') === 'true') return
+  tab.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
   await settle()
 }
 
@@ -765,24 +783,24 @@ await check('显示「今日已签到」', () => {
 await check('显示余额 $1.2345', () => {
   if (!settingsText.includes('$1.2345')) throw new Error('缺少余额')
 })
-await check('显示供应商 id', () => {
-  if (!settingsText.includes('agentrouter')) throw new Error('缺少 provider id')
-})
 await check('显示签到历史入口', () => {
   if (!settingsText.includes('签到历史')) throw new Error('缺少历史区')
 })
-await check('显示模型状态区块', () => {
-  if (!settingsText.includes('模型状态')) throw new Error('缺少模型状态区')
-  if (!settingsText.includes('98.76%') || !settingsText.includes('1 / 2')) throw new Error('缺少可用率 / 可用模型汇总')
-  if (!settingsText.includes('数据更新于')) throw new Error('缺少数据更新时间')
+// 模型挂了的信号在「模型」tab 里；先切过去看，再切回账号池继续断言。
+await switchTab(settings.container, 'model')
+const modelText = settings.text()
+await check('模型 tab 显示供应商与模型状态区块', () => {
+  if (!modelText.includes('模型状态')) throw new Error('缺少模型状态区')
+  if (!modelText.includes('98.76%') || !modelText.includes('1 / 2')) throw new Error('缺少可用率 / 可用模型汇总')
+  if (!modelText.includes('数据更新于')) throw new Error('缺少数据更新时间')
 })
 await check('模型状态显示每个模型的等级与延迟', () => {
-  if (!settingsText.includes('99.90%') || !settingsText.includes('1800 ms')) throw new Error('缺少可用率或首字延迟')
-  if (!settingsText.includes('不可用')) throw new Error('缺少 down 模型的「不可用」徽标')
-  if (!settingsText.includes('最近有效心跳：完全不可用')) throw new Error('最后一格为灰时没有回退到前一个非灰心跳')
-  if (!settingsText.includes('最近有效心跳：可用')) throw new Error('缺少正常模型的有效心跳提示')
-  if (!settingsText.includes('每 5 分钟自动刷新')) throw new Error('缺少模型状态自动刷新间隔')
-  if (!settingsText.includes('1200 ms')) throw new Error('缺少平均延迟')
+  if (!modelText.includes('99.90%') || !modelText.includes('1800 ms')) throw new Error('缺少可用率或首字延迟')
+  if (!modelText.includes('不可用')) throw new Error('缺少 down 模型的「不可用」徽标')
+  if (!modelText.includes('最近有效心跳：完全不可用')) throw new Error('最后一格为灰时没有回退到前一个非灰心跳')
+  if (!modelText.includes('最近有效心跳：可用')) throw new Error('缺少正常模型的有效心跳提示')
+  if (!modelText.includes('每 5 分钟自动刷新')) throw new Error('缺少模型状态自动刷新间隔')
+  if (!modelText.includes('1200 ms')) throw new Error('缺少平均延迟')
 })
 await check('心跳格子带时间与等级提示', () => {
   const cells = [...settings.container.querySelectorAll('span[title]')].map(node => node.getAttribute('title'))
@@ -792,7 +810,8 @@ await check('心跳格子带时间与等级提示', () => {
   if (bars.length < 5) throw new Error('心跳格子数量不足')
 })
 await check('页面不含 undefined / [object Object]', () => {
-  if (settingsText.includes('undefined') || settingsText.includes('[object Object]')) {
+  if (settingsText.includes('undefined') || settingsText.includes('[object Object]')
+    || modelText.includes('undefined') || modelText.includes('[object Object]')) {
     throw new Error('渲染结果里有 undefined 或 [object Object]')
   }
 })
@@ -812,17 +831,22 @@ await check('插件详情页不再展示签到、模型状态与历史数据', (
 })
 
 // ── 模型 Key 区（自动获取这条链路） ─────────────────────────────
-await check('显示「账号池」与「模型 Key」两个分区', () => {
-  if (!settingsText.includes('账号池') || !settingsText.includes('模型 Key')) {
+await switchTab(settings.container, 'pool')
+const poolText = settings.text()
+await check('账号池 tab 显示「账号池」与「模型 Key」两个分区', () => {
+  if (!poolText.includes('账号池') || !poolText.includes('模型 Key')) {
     throw new Error('缺少账号区或 Key 区标题')
   }
 })
 await check('Key 区标注来源为自动获取', () => {
-  if (!settingsText.includes('自动获取 sk-abcd…mnop')) {
+  if (!poolText.includes('自动获取 sk-abcd…mnop')) {
     throw new Error('Key 来源或掩码没显示')
   }
 })
-await check('站点地址是可编辑输入并预填当前地址', () => {
+await switchTab(settings.container, 'diagnostics')
+const diagText = settings.text()
+await check('诊断 tab 显示供应商 id 与站点地址', () => {
+  if (!diagText.includes('agentrouter')) throw new Error('缺少 provider id')
   const input = settings.container.querySelector('input[type="url"]')
   if (input === null) throw new Error('没有站点地址输入框')
   if (input.value !== 'https://agentrouter.org') throw new Error(`当前站点地址 ${input.value}`)
@@ -832,13 +856,12 @@ await check('站点地址是可编辑输入并预填当前地址', () => {
     .find(node => (node.textContent ?? '').trim() === '站点')
   if (heading === undefined) throw new Error('没有站点分区标题')
 })
-await check('当前配置在最下面，高级信息合并进同一条分区', () => {
-  const configIndex = settingsText.indexOf('当前配置')
-  const advancedIndex = settingsText.indexOf('高级信息')
+await check('诊断 tab 的当前配置与高级信息合并进同一条分区', () => {
+  const configIndex = diagText.indexOf('当前配置')
+  const advancedIndex = diagText.indexOf('高级信息')
   if (configIndex < 0 || advancedIndex < 0) throw new Error('缺少当前配置或高级信息入口')
   if (advancedIndex < configIndex) throw new Error('高级信息仍在当前配置之前')
-  if (configIndex < settingsText.indexOf('开关')) throw new Error('当前配置不在页面下方的配置区')
-  if (settingsText.includes('诊断信息')) throw new Error('当前配置与诊断信息仍是两个分区')
+  if (diagText.includes('诊断信息')) throw new Error('当前配置与诊断信息仍是两个分区')
   const section = settings.container.querySelector('[data-section="current-config"]')
   if (section === null) throw new Error('没有标记当前配置分区')
   const text = section.textContent ?? ''
@@ -847,6 +870,7 @@ await check('当前配置在最下面，高级信息合并进同一条分区', (
   }
   if (text.includes('失败自动重试')) throw new Error('高级字段默认应折叠')
 })
+await switchTab(settings.container, 'pool')
 await check('模型 Key 取值方式放在账号池里，默认手动并提供三种选项', () => {
   const strategySelect = [...settings.container.querySelectorAll('select')]
     .find(node => [...node.options].some(option => option.value === 'round-robin'))
@@ -858,7 +882,9 @@ await check('模型 Key 取值方式放在账号池里，默认手动并提供�
   }
   if (!settingsText.includes('每次模型请求从账号池怎么取 Key')) throw new Error('账号池里没有取值方式说明')
   if (!settingsText.includes('下次用：demo@example.com')) throw new Error('没有显示下次模型请求会用的账号')
-  if (!settingsText.includes('模型供应商与状态')) throw new Error('模型供应商与状态没有合并成一个分区')
+  if (!modelText.includes('模型供应商与状态')) throw new Error('模型 tab 没有模型供应商与状态分区')
+  if (settingsText.includes('模型供应商与状态')) throw new Error('模型供应商与状态不应出现在账号池 tab')
+  if (settingsText.includes('当前配置')) throw new Error('当前配置不应出现在账号池 tab')
   if (settingsText.includes('AgentRouter 设置')) throw new Error('设置页顶部仍有旧 hero')
 })
 await check('切换取值方式立即调 saveSettings，固定账号可单独选择', async () => {
@@ -937,11 +963,39 @@ await check('手动取值时提供「当前账号」选择器，切换立即调 
 
 // ── 设置页（settings.section） ─────────────────────────────────
 console.log('\n[4c] 设置页')
-await check('设置页承载签到、账号池、模型状态、历史与全部配置区', () => {
-  for (const label of ['① 账号池', '模型状态', '签到历史', '模型供应商', '模型请求与刷新', '开关', '当前配置']) {
-    if (!settingsText.includes(label)) throw new Error(`缺少「${label}」`)
+await check('设置页分红三个 tab：账号池 / 模型 / 诊断，默认账号池', () => {
+  const tabs = [...settings.container.querySelectorAll('button[role="tab"]')]
+  if (tabs.map(tab => (tab.textContent ?? '').trim()).join('/') !== '账号池/模型/诊断') {
+    throw new Error(`tab 列表为 ${tabs.map(tab => tab.textContent).join('/')}`)
   }
-  if (settingsText.includes('② 模型 Key')) throw new Error('设置页还残留旧的全局 Key 分区')
+  if (tabs[0].getAttribute('aria-selected') !== 'true') throw new Error('默认没有选中账号池 tab')
+  if (tabs[1].getAttribute('aria-selected') !== 'false' || tabs[2].getAttribute('aria-selected') !== 'false') {
+    throw new Error('非当前 tab 没有标记 aria-selected=false')
+  }
+  if (settings.container.querySelector('[data-tab-panel]')?.getAttribute('data-tab-panel') !== 'pool') {
+    throw new Error('默认面板不是 pool')
+  }
+})
+await check('账号池 tab 承载账号池、签到历史与开关，不混入其他 tab 内容', () => {
+  const text = settings.text()
+  for (const label of ['① 账号池', '签到历史', '开关', '每天自动签到', '启用模型供应商']) {
+    if (!text.includes(label)) throw new Error(`账号池 tab 缺少「${label}」`)
+  }
+  for (const selector of ['[data-section="provider-status"]', '[data-section="current-config"]', '[data-section="site"]', '[data-section="model-settings"]']) {
+    if (settings.container.querySelector(selector) !== null) throw new Error(`账号池 tab 里出现了 ${selector}`)
+  }
+  if (text.includes('② 模型 Key')) throw new Error('设置页还残留旧的全局 Key 分区')
+})
+await switchTab(settings.container, 'model')
+await check('模型 tab 承载模型供应商与状态、模型请求与刷新', () => {
+  const text = settings.text()
+  for (const label of ['模型供应商与状态', '模型状态', '模型请求与刷新', '余额刷新间隔', '模型目录刷新间隔', '上下文窗口', '失败自动重试次数']) {
+    if (!text.includes(label)) throw new Error(`模型 tab 缺少「${label}」`)
+  }
+  if (settings.container.querySelector('[data-section="account-pool"]') !== null) {
+    throw new Error('模型 tab 里出现了账号池')
+  }
+  if (text.includes('签到历史') || text.includes('每天自动签到')) throw new Error('模型 tab 里仍有签到历史或签到开关')
 })
 await check('模型状态内容位于模型供应商分区的框内', () => {
   const section = settings.container.querySelector('[data-section="provider-status"]')
@@ -954,6 +1008,12 @@ await check('模型状态内容位于模型供应商分区的框内', () => {
     throw new Error('模型状态卡片没有和模型供应商分区在一起')
   }
 })
+await check('模型 tab 显示 UA 门禁说明与模型列表入口', () => {
+  const text = settings.text()
+  if (!text.includes('unauthorized client detected')) throw new Error('缺少 UA 门禁说明')
+  if (!text.includes('查看模型列表')) throw new Error('缺少模型列表入口')
+})
+await switchTab(settings.container, 'pool')
 await check('账号卡片不再放模型 Key 的输入和操作', () => {
   const labels = [...settings.container.querySelectorAll('button')].map(b => (b.textContent ?? '').trim())
   const forbidden = ['自动获取模型 Key', '重新自动获取模型 Key', '验证连通性', '验证并保存', '保存这个 Key', '删除 Key']
@@ -963,14 +1023,8 @@ await check('账号卡片不再放模型 Key 的输入和操作', () => {
     throw new Error('账号卡片里还有 Key 输入框')
   }
 })
-await check('设置页显示 UA 门禁说明', () => {
-  if (!settingsText.includes('unauthorized client detected')) throw new Error('缺少 UA 门禁说明')
-})
-await check('设置页显示「GitHub 注册需先设密码」提示', () => {
+await check('账号池 tab 显示「GitHub 注册需先设密码」提示', () => {
   if (!settingsText.includes('修改密码')) throw new Error('缺少设密码提示')
-})
-await check('设置页显示模型列表入口', () => {
-  if (!settingsText.includes('查看模型列表')) throw new Error('缺少模型列表入口')
 })
 await check('Key 的配置与获取入口都在账号编辑弹窗里', async () => {
   await clickExact(settings.container, '编辑')
@@ -1001,20 +1055,31 @@ await check('Key 的配置与获取入口都在账号编辑弹窗里', async () 
   await settle()
   if (settings.container.querySelector('[role="dialog"]') !== null) throw new Error('关闭按钮没有关闭弹窗')
 })
-await check('设置页显示令牌名', () => {
-  if (!settingsText.includes('dsh-connect-agentrouter')) throw new Error('缺少令牌名提示')
-})
-await check('设置页显示刷新节奏与开关', () => {
+await check('账号池 tab 的开关直接渲染且默认勾选', () => {
   const text = settings.text()
-  for (const label of ['模型请求与刷新', '余额刷新间隔', '模型目录刷新间隔', '上下文窗口', '每天自动签到', '启用模型供应商']) {
-    if (!text.includes(label)) throw new Error(`缺少「${label}」`)
+  for (const label of ['每天自动签到', '启用模型供应商']) {
+    if (!text.includes(label)) throw new Error(`账号池 tab 缺少开关「${label}」`)
   }
+  if (checkboxByLabel(settings.container, '每天自动签到').checked !== true) throw new Error('自动签到开关默认未勾选')
 })
-await check('设置页默认值来自 state.settings', () => {
+await switchTab(settings.container, 'diagnostics')
+await check('诊断 tab 显示令牌名与站点版本等只读配置', () => {
+  const text = settings.text()
+  if (!text.includes('dsh-connect-agentrouter')) throw new Error('缺少令牌名提示')
+  if (!text.includes('当前配置') || !text.includes('站点版本')) throw new Error('诊断 tab 缺少当前配置')
+})
+await switchTab(settings.container, 'model')
+await check('模型 tab 默认值来自 state.settings', () => {
   const numbers = [...settings.container.querySelectorAll('input[type="number"]')]
-  if (numbers.length !== 2) throw new Error(`number 输入框 ${numbers.length} 个`)
-  if (numbers[0].value !== '3' || numbers[1].value !== '300') {
-    throw new Error(`默认为 ${numbers.map(node => node.value).join(' / ')}`)
+  if (numbers.length !== 3) throw new Error(`number 输入框 ${numbers.length} 个`)
+  const balanceInput = numberInputByLabel(settings.container, '余额刷新间隔')
+  const modelInput = numberInputByLabel(settings.container, '模型目录刷新间隔')
+  const retriesInput = numberInputByLabel(settings.container, '失败自动重试次数')
+  if (balanceInput.value !== '3' || modelInput.value !== '300' || retriesInput.value !== '5') {
+    throw new Error(`默认为 ${balanceInput.value} / ${modelInput.value} / ${retriesInput.value}`)
+  }
+  if (retriesInput.min !== '0' || retriesInput.max !== '20') {
+    throw new Error(`重试次数输入范围为 ${retriesInput.min}–${retriesInput.max}`)
   }
   const selects = [...settings.container.querySelectorAll('select')]
   const ua = selects.find(node => [...node.options].some(option => option.value === 'custom'))
@@ -1062,9 +1127,9 @@ await check('主按钮文字跟随主题前景色（暗色下不能和浅色底�
   }
 })
 await check('改间隔后保存发出 saveSettings', async () => {
-  const numbers = [...settings.container.querySelectorAll('input[type="number"]')]
-  setInputValue(numbers[0], '5')
-  setInputValue(numbers[1], '12')
+  setInputValue(numberInputByLabel(settings.container, '余额刷新间隔'), '5')
+  setInputValue(numberInputByLabel(settings.container, '模型目录刷新间隔'), '12')
+  setInputValue(numberInputByLabel(settings.container, '失败自动重试次数'), '2')
   await settle()
   rpcCalls.length = 0
   await clickButton(settings.container, '保存设置')
@@ -1072,6 +1137,12 @@ await check('改间隔后保存发出 saveSettings', async () => {
   if (call === undefined) throw new Error(`没有发出 saveSettings：${rpcCalls.map(c => c.method).join(',')}`)
   if (call.params?.balanceRefreshMinutes !== 5 || call.params?.modelRefreshMinutes !== 12) {
     throw new Error(`参数为 ${JSON.stringify(call.params)}`)
+  }
+  if (call.params?.retries !== 2) {
+    throw new Error(`重试次数没有随设置一起保存：${JSON.stringify(call.params)}`)
+  }
+  if (!settings.text().includes('失败自动重试 2 次已生效')) {
+    throw new Error('保存后没有提示重试次数已生效')
   }
   if (call.params?.userAgent !== 'claude-code' || call.params?.customUserAgent !== '' || call.params?.reasoningEffort !== '') {
     throw new Error(`请求 UA / 思考等级没有随设置一起保存：${JSON.stringify(call.params)}`)
@@ -1109,17 +1180,21 @@ await check('可保存自定义 UA 与默认思考等级', async () => {
   if (call.params?.contextWindow !== 512000) {
     throw new Error(`上下文窗口参数为 ${call.params?.contextWindow}`)
   }
-  if (!settings.text().includes('上下文窗口（512K）已生效')) {
-    throw new Error('保存后没有提示上下文窗口已生效')
+  if (!settings.text().includes('上下文窗口（512K）') || !settings.text().includes('失败自动重试 2 次已生效')) {
+    throw new Error('保存后没有提示上下文窗口与重试次数已生效')
   }
 })
 await check('放弃修改恢复已保存的上下文窗口与其他设置', async () => {
   const contextWindowSelect = [...settings.container.querySelectorAll('select')]
     .find(node => [...node.options].some(option => option.value === '1000000'))
   setSelectValue(contextWindowSelect, '256000')
+  const retriesInput = numberInputByLabel(settings.container, '失败自动重试次数')
+  setInputValue(retriesInput, '0')
   await settle()
   if (!settings.text().includes('有未保存的修改')) throw new Error('修改上下文窗口后没有标记未保存')
   await clickButton(settings.container, '放弃修改')
+  const retriesAfter = numberInputByLabel(settings.container, '失败自动重试次数')
+  if (retriesAfter.value !== '5') throw new Error(`放弃修改后重试次数为 ${retriesAfter.value}`)
   const after = [...settings.container.querySelectorAll('select')]
     .find(node => [...node.options].some(option => option.value === '1000000'))
   if (after.value !== '1000000') throw new Error(`放弃修改后上下文窗口为 ${after.value}`)
@@ -1166,7 +1241,8 @@ await check('测试站点放行使用表单 UA 草稿，且不保存设置', asy
     throw new Error(`测试站点放行改动了已保存设置：${JSON.stringify(stateForFetch.settings)}`)
   }
 })
-await check('设置页开关直接调用 RPC', async () => {
+await switchTab(settings.container, 'pool')
+await check('账号池 tab 的开关直接调用 RPC', async () => {
   rpcCalls.length = 0
   const first = checkboxByLabel(settings.container, '每天自动签到')
   first.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
@@ -1198,6 +1274,7 @@ await check('非预设上下文窗口也会出现在下拉并保持选中', asyn
   }
   const view = await mount(React.createElement(SettingsView))
   try {
+    await switchTab(view.container, 'model')
     const select = [...view.container.querySelectorAll('select')]
       .find(node => [...node.options].some(option => option.value === '400000'))
     if (select === undefined) throw new Error('自定义上下文窗口没有出现在下拉里')
@@ -1325,6 +1402,7 @@ await check('点「立即签到」发出 checkInNow', async () => {
     throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
   }
 })
+await switchTab(settings.container, 'model')
 await check('点「刷新状态」发出 refreshModelStatus', async () => {
   rpcCalls.length = 0
   await clickButton(settings.container, '刷新状态')
@@ -1332,6 +1410,7 @@ await check('点「刷新状态」发出 refreshModelStatus', async () => {
     throw new Error(`发出的 RPC：${rpcCalls.map(c => c.method).join(', ') || '（无）'}`)
   }
 })
+await switchTab(settings.container, 'pool')
 await check('点「签到历史」展开历史', async () => {
   await clickButton(settings.container, '展开')
   if (!settings.text().includes('签到成功，额度已到账')) throw new Error('历史没展开')
@@ -1421,6 +1500,7 @@ await check('点弹窗关闭按钮可回到账号池', async () => {
   await clickExact(settings2.container, '×')
   if (settings2.container.querySelector('[role="dialog"]') !== null) throw new Error('点击关闭后弹窗还在')
 })
+await switchTab(settings2.container, 'model')
 await check('点「同步模型列表」发出 refreshModels', async () => {
   rpcCalls.length = 0
   await clickButton(settings2.container, '同步模型列表')
@@ -1432,6 +1512,7 @@ await check('点「查看模型列表」展开表格', async () => {
   await clickButton(settings2.container, '查看模型列表')
   if (!settings2.text().includes('deepseek-v4.1-flash')) throw new Error('模型表格没展开')
 })
+await switchTab(settings2.container, 'diagnostics')
 await check('点「高级信息」展开重试与转发统计', async () => {
   await clickButton(settings2.container, '高级信息')
   const section = settings2.container.querySelector('[data-section="current-config"]')
@@ -1446,8 +1527,9 @@ await check('点「高级信息」展开重试与转发统计', async () => {
   if (!text.includes('模型供应商 ID')) throw new Error('展开后丢了基础配置行')
   const duplicateIdRow = [...section.querySelectorAll('td')].some(node => (node.textContent ?? '').trim() === '供应商 ID')
   if (duplicateIdRow) throw new Error('高级信息仍重复显示供应商 ID')
-  if (!settings2.text().includes('unauthorized client detected')) throw new Error('缺少 UA 门禁说明')
+  if (settings2.container.querySelector('input[type="url"]') === null) throw new Error('诊断 tab 里缺少站点地址输入框')
 })
+await switchTab(settings2.container, 'pool')
 await check('点「设为当前」发出 setActiveAccount', async () => {
   rpcCalls.length = 0
   await clickButton(settings2.container, '设为当前')
@@ -1601,6 +1683,7 @@ await check('修改站点地址发 saveSettings({ baseUrl }) 并回填归一化�
   stateForFetch = FULL_STATE
   const view = await mount(React.createElement(SettingsView))
   try {
+    await switchTab(view.container, 'diagnostics')
     const input = view.container.querySelector('input[type="url"]')
     if (input === null) throw new Error('没有站点地址输入框')
     setInputValue(input, 'https://mirror.example.com/api/')

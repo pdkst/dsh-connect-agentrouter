@@ -4,8 +4,9 @@
  * 两个落点：
  * - `plugins.bundle.config`（keyed，key = 本包包名）——插件详情页。`view === 'summary'`
  *   渲染成一行摘要，挂在插件卡片上；`view === 'page'` 只剩一句指向设置页的指引。
- * - `settings.section`（id = `agentrouter`）——DSH「设置」里的独立一页：账号池
- *   （含模型 Key 与取值方式）、模型供应商与状态、签到历史、刷新节奏与开关都在这里。
+ * - `settings.section`（id = `agentrouter`）——DSH「设置」里的独立一页，分三个 tab：
+ *   账号池（账号池、签到历史、开关）、模型（模型供应商与状态、模型请求与刷新）、
+ *   诊断（站点、当前配置与高级信息）。
  *
  * 数据走同源 fetch 调 Host 的 `/plugin/dsh-connect-agentrouter/rpc`：第三方
  * bundle 无法在运行时注册新的 Remote 方法，webServer 路由是官方给的插件自有
@@ -77,7 +78,7 @@ window.__ModuleLoader__.load({
       if (result === null || result === undefined) return ''
       const code = result.code
       const message = typeof result.message === 'string' ? result.message : ''
-      if (code === 'NO_ACCOUNT') return '先在下面的账号池里添加一个 AgentRouter 账号，之后每天会自动签到。'
+      if (code === 'NO_ACCOUNT') return '先在「账号池」里添加一个 AgentRouter 账号，之后每天会自动签到。'
       if (code === 'BAD_CREDENTIALS') {
         return '用户名或密码不正确，请核对后重填。如果你一直用 GitHub 登录、从没设过站点密码，先去 AgentRouter「个人设置 → 修改密码」设一个。'
       }
@@ -346,6 +347,30 @@ window.__ModuleLoader__.load({
         borderRadius: 10,
         border: '1px solid var(--dsw-alias-border-l1)',
         background: 'var(--dsw-alias-bg-layer-1)',
+      },
+      // 设置页按「账号池 / 模型 / 诊断」分成三个 tab：一次只看一组相关配置，
+      // 避免一屏纵向堆七八个分区。tab 栏样式只用宿主主题 token。
+      tabs: {
+        display: 'flex',
+        gap: 4,
+        borderBottom: '1px solid var(--dsw-alias-border-l1)',
+      },
+      tab: (active) => ({
+        font: 'inherit',
+        fontSize: 13,
+        fontWeight: active ? 600 : 500,
+        padding: '8px 14px',
+        marginBottom: -1,
+        border: 'none',
+        borderBottom: '2px solid ' + (active ? 'var(--dsw-alias-brand-primary)' : 'transparent'),
+        background: 'transparent',
+        color: active ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
+        cursor: 'pointer',
+      }),
+      tabPanel: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 16,
       },
       sectionHead: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
       sectionTitle: { fontSize: 13, fontWeight: 600 },
@@ -1090,7 +1115,7 @@ window.__ModuleLoader__.load({
     // ── 插件详情页：指向设置页 ─────────────────────────────────
     /**
      * `plugins.bundle.config` 的 page 视图。
-     * 今日签到、模型 Key、模型状态、签到历史等状态与全部配置都移到了
+     * 签到、模型 Key、模型状态、签到历史等状态与全部配置都移到了
      * 「设置 → AgentRouter」；插件详情页只留一句指引。
      */
     function Panel() {
@@ -1104,10 +1129,14 @@ window.__ModuleLoader__.load({
     // ── 设置页 ─────────────────────────────────────────────────
     /**
      * DSH「设置」里的独立一页（settings.section slot）。
-     * 这里是 AgentRouter 的完整入口：账号池与模型 Key 取值方式、
-     * 模型供应商与状态、签到历史、刷新节奏和开关。插件详情页只留指引。
+     * 页面分成三个 tab，一次只展示一组内容：
+     * - 账号池：账号池与模型 Key 取值方式、签到历史、开关；
+     * - 模型：模型供应商与状态、模型请求与刷新；
+     * - 诊断：站点地址、当前配置与高级信息。
+     * 插件详情页只留指引。
      */
     function SettingsPage() {
+      const [activeTab, setActiveTab] = useState('pool')
       const [state, setState] = useState(null)
       const [loadError, setLoadError] = useState('')
       const [actionError, setActionError] = useState('')
@@ -1132,6 +1161,7 @@ window.__ModuleLoader__.load({
       const [customUserAgent, setCustomUserAgent] = useState('')
       const [reasoningEffort, setReasoningEffort] = useState('')
       const [contextWindow, setContextWindow] = useState(String(CONTEXT_WINDOW_FALLBACK))
+      const [retries, setRetries] = useState('5')
       const [siteTestResult, setSiteTestResult] = useState(null)
       const [dirty, setDirty] = useState(false)
       const [showHistory, setShowHistory] = useState(false)
@@ -1157,6 +1187,7 @@ window.__ModuleLoader__.load({
             setCustomUserAgent(String(next?.settings?.customUserAgent ?? next?.provider?.customUserAgent ?? ''))
             setReasoningEffort(String(next?.settings?.reasoningEffort ?? ''))
             setContextWindow(String(next?.settings?.contextWindow ?? CONTEXT_WINDOW_FALLBACK))
+            setRetries(String(next?.settings?.retries ?? next?.provider?.retry?.retries ?? 5))
             setSiteDraft(String(next?.settings?.baseUrl ?? next?.site?.baseUrl ?? ''))
           }
         } catch (error) {
@@ -1522,6 +1553,7 @@ window.__ModuleLoader__.load({
           customUserAgent: customUserAgent.trim(),
           reasoningEffort,
           contextWindow: Number(contextWindow),
+          retries: Number(retries),
         })
         if (mounted.current) {
           setDirty(false)
@@ -1532,10 +1564,11 @@ window.__ModuleLoader__.load({
             if (typeof saved.customUserAgent === 'string') setCustomUserAgent(saved.customUserAgent)
             if (typeof saved.reasoningEffort === 'string') setReasoningEffort(saved.reasoningEffort)
             if (saved.contextWindow !== undefined) setContextWindow(String(saved.contextWindow))
+            if (saved.retries !== undefined) setRetries(String(saved.retries))
           }
         }
         return result
-      }, (result) => `已保存：余额每 ${result?.settings?.balanceRefreshMinutes ?? minutes} 分钟刷新，模型目录每 ${result?.settings?.modelRefreshMinutes ?? modelMinutes} 分钟刷新；UA、默认思考等级与上下文窗口（${contextWindowShort(result?.settings?.contextWindow ?? contextWindow)}）已生效`)
+      }, (result) => `已保存：余额每 ${result?.settings?.balanceRefreshMinutes ?? minutes} 分钟刷新，模型目录每 ${result?.settings?.modelRefreshMinutes ?? modelMinutes} 分钟刷新；UA、默认思考等级、上下文窗口（${contextWindowShort(result?.settings?.contextWindow ?? contextWindow)}）与失败自动重试 ${result?.settings?.retries ?? retries} 次已生效`)
 
       const onToggleCheckIn = () => run('checkInToggle', () => rpc('setCheckInEnabled', {
         enabled: state?.schedule?.enabled === false,
@@ -1695,6 +1728,12 @@ window.__ModuleLoader__.load({
         setDropTarget(null)
       }
 
+      const TABS = [
+        { id: 'pool', label: '账号池' },
+        { id: 'model', label: '模型' },
+        { id: 'diagnostics', label: '诊断' },
+      ]
+
       return h('div', { style: S.root },
         notice !== '' ? h(Notice, null, notice) : null,
         actionError !== '' ? h(Notice, { tone: 'error' }, actionError) : null,
@@ -1730,8 +1769,29 @@ window.__ModuleLoader__.load({
               h('div', { style: { marginTop: 4 } }, explainError(last.apiKey))))
           : null,
 
+        // ── 分区 tab ───────────────────────────────────────────
+        h('div', { style: S.tabs, role: 'tablist', 'aria-label': 'AgentRouter 设置分区' },
+          TABS.map(tab => h('button', {
+            key: tab.id,
+            type: 'button',
+            role: 'tab',
+            id: `agentrouter-tab-${tab.id}`,
+            'data-tab': tab.id,
+            'aria-selected': activeTab === tab.id,
+            'aria-controls': `agentrouter-tabpanel-${tab.id}`,
+            style: S.tab(activeTab === tab.id),
+            onClick: () => setActiveTab(tab.id),
+          }, tab.label))),
+        h('div', {
+          style: S.tabPanel,
+          role: 'tabpanel',
+          id: `agentrouter-tabpanel-${activeTab}`,
+          'aria-labelledby': `agentrouter-tab-${activeTab}`,
+          'data-tab-panel': activeTab,
+        },
+
         // ── 首次配置引导 ───────────────────────────────────────
-        needsFirstRun
+        activeTab === 'pool' && needsFirstRun
           ? h('div', { style: S.section },
             h('div', { style: S.sectionTitle }, '三步用起来'),
             h('ol', { style: { margin: '4px 0 0', paddingLeft: 20, fontSize: 12, lineHeight: 1.8 } },
@@ -1748,8 +1808,9 @@ window.__ModuleLoader__.load({
               '账号密码只用来登录站点，模型 Key 才是调用模型用的凭据。两者插件都会存进 DSH 的凭据库；每次登录成功后，模型 Key 也会自动确认一遍是否仍然可用。'))
           : null,
 
-        // ── 站点地址 ───────────────────────────────────────────
-        h('div', { style: S.section },
+        // ── 诊断 tab：站点地址 ─────────────────────────────────
+        activeTab === 'diagnostics'
+          ? h('div', { style: S.section, 'data-section': 'site' },
           h('div', { style: S.sectionHead },
             h('span', { style: S.sectionTitle }, '站点'),
             h(Badge, null, '所有账号共用')),
@@ -1778,10 +1839,12 @@ window.__ModuleLoader__.load({
               title: siteDraft.trim() === state.site.baseUrl ? '地址没有修改' : undefined,
             }, '保存站点地址')),
           h('p', { style: S.sectionHint },
-            '签到、自动获取模型 Key、刷新余额和模型请求都会走这个地址。通常填 https://agentrouter.org（可带部署子路径，不能带查询参数或 # 片段）。修改并保存后会清空旧站点的登录会话和模型状态缓存，并按新地址重新读取站点信息与模型目录；账号密码和模型 Key 保留。')),
+            '签到、自动获取模型 Key、刷新余额和模型请求都会走这个地址。通常填 https://agentrouter.org（可带部署子路径，不能带查询参数或 # 片段）。修改并保存后会清空旧站点的登录会话和模型状态缓存，并按新地址重新读取站点信息与模型目录；账号密码和模型 Key 保留。'))
+          : null,
 
-        // ── 账号池 ─────────────────────────────────────────────
-        h('div', { style: S.section },
+        // ── 账号池 tab：账号池 ─────────────────────────────────
+        activeTab === 'pool'
+          ? h('div', { style: S.section, 'data-section': 'account-pool' },
           h('div', { style: S.sectionHead },
             h('span', { style: S.sectionTitle }, '① 账号池'),
             accounts.length === 0
@@ -1990,10 +2053,12 @@ window.__ModuleLoader__.load({
           h('p', { style: S.sectionHint },
             '添加账号不会自动把它设为当前账号；密码只保存在 DSH 的凭据库里。手动填写的模型 Key 不会被登录后的自动同步覆盖。'),
           h('p', { style: S.sectionHint },
-            `打开本页时，余额每 ${balanceMinutes} 分钟自动刷新一次${balanceRefreshing ? '（正在刷新…）' : ''}；离开本页就停。刷新节奏在下面「模型请求与刷新」里改。`)),
+            `打开本页时，余额每 ${balanceMinutes} 分钟自动刷新一次${balanceRefreshing ? '（正在刷新…）' : ''}；离开本页就停。刷新节奏在「模型」tab 的「模型请求与刷新」里改。`))
+          : null,
 
-        // ── 供应商 ─────────────────────────────────────────────
-        h('div', { style: S.section, 'data-section': 'provider-status' },
+        // ── 模型 tab：模型供应商与状态 ─────────────────────────
+        activeTab === 'model'
+          ? h('div', { style: S.section, 'data-section': 'provider-status' },
           h('div', { style: S.sectionHead },
             h('span', { style: S.sectionTitle }, '模型供应商与状态'),
             providerOk
@@ -2020,8 +2085,8 @@ window.__ModuleLoader__.load({
             providerOk
               ? `已把 AgentRouter 接进 DSH 的模型选择，共 ${state.models.length} 个模型${state.modelsAt !== null ? `（同步于 ${relativeTime(state.modelsAt)}）` : ''}。`
               : state.provider.enabled
-                ? '供应商没能注册成功，模型选择器里不会出现 AgentRouter。到下面「开关」里把供应商关掉再打开可以重试注册，也可以看 DSH 日志里以 [agentrouter] 开头的行。'
-                : '供应商已关闭，插件只做每日签到。到下面「开关」里可以把它重新打开。'),
+                ? '供应商没能注册成功，模型选择器里不会出现 AgentRouter。到「账号池」tab 的「开关」里把供应商关掉再打开可以重试注册，也可以看 DSH 日志里以 [agentrouter] 开头的行。'
+                : '供应商已关闭，插件只做每日签到。到「账号池」tab 的「开关」里可以把它重新打开。'),
           state.provider.enabled && !providerOk && state.provider.failure
             ? h(Notice, { tone: 'error' },
               h('div', null,
@@ -2143,10 +2208,11 @@ window.__ModuleLoader__.load({
                 ` · 每 ${state.modelStatusRefresh?.intervalMinutes ?? 5} 分钟自动刷新`,
                 state.modelStatusRefresh?.nextAt
                   ? ` · 下次 ${formatTime(state.modelStatusRefresh.nextAt, state.timeZone)}`
-                  : ''))),
+                  : ''))) : null,
 
-        // ── 历史 ───────────────────────────────────────────────
-        h('div', { style: S.section },
+        // ── 账号池 tab：签到历史 ───────────────────────────────
+        activeTab === 'pool'
+          ? h('div', { style: S.section, 'data-section': 'history' },
           h('div', { style: S.sectionHead },
             h('span', { style: S.sectionTitle }, '签到历史'),
             h(Badge, null, state.history.length > HISTORY_LIMIT
@@ -2172,10 +2238,11 @@ window.__ModuleLoader__.load({
                       entry.ok ? h(Badge, { tone: 'ok' }, '成功') : h(Badge, { tone: 'warn' }, '失败')),
                     h('td', { style: S.td }, entry.message || '—'),
                     h('td', { style: S.td }, typeof entry.balance === 'number' ? `$${entry.balance.toFixed(4)}` : '—'))))))
-            : null),
+            : null) : null,
 
-        // 模型请求与刷新节奏
-        h('div', { style: S.section },
+        // ── 模型 tab：模型请求与刷新节奏 ───────────────────────
+        activeTab === 'model'
+          ? h('div', { style: S.section, 'data-section': 'model-settings' },
           h('div', { style: S.sectionHead },
             h('span', { style: S.sectionTitle }, '模型请求与刷新'),
             dirty ? h(Badge, { tone: 'warn' }, '有未保存的修改') : null,
@@ -2194,6 +2261,7 @@ window.__ModuleLoader__.load({
                   setCustomUserAgent(String(state.settings?.customUserAgent ?? state.provider?.customUserAgent ?? ''))
                   setReasoningEffort(String(state.settings?.reasoningEffort ?? ''))
                   setContextWindow(String(state.settings?.contextWindow ?? CONTEXT_WINDOW_FALLBACK))
+                  setRetries(String(state.settings?.retries ?? state.provider?.retry?.retries ?? 5))
                   setSiteTestResult(null)
                   setDirty(false)
                 },
@@ -2281,6 +2349,19 @@ window.__ModuleLoader__.load({
                 contextWindowOptionLabel(value)))))),
           h('p', { style: { ...S.sectionHint, margin: 0 } },
             '窗口越大，DSH 自动压缩历史越晚：默认 1M tokens，按 DSH 默认策略约到 80 万 tokens 才触发压缩；调小会更早压缩。这里只调整 DSH 的上下文预算，不会改变模型真实能力——请按模型实际支持的上下文长度选择，填得过高时请求可能被站点拒绝。保存后立即更新模型供应商的窗口，已打开的会话也会按新窗口重新计算压缩阈值。'),
+          h('div', { style: S.row },
+            h('label', { style: S.label }, '失败自动重试次数（0–20）',
+              h('input', {
+                style: S.input,
+                type: 'number',
+                min: 0,
+                max: 20,
+                step: 1,
+                value: retries,
+                onChange: (event) => { setRetries(event.target.value); setDirty(true) },
+              }))),
+          h('p', { style: { ...S.sectionHint, margin: 0 } },
+            '模型请求遇到限流（429）、服务端临时故障（5xx）、网络错误、错误响应体或空流时，转发层会自动退避重试；0 表示不重试，默认 5 次（共 6 次尝试）。保存后下一次模型请求立即生效。'),
           h('p', { style: S.sectionHint },
             '余额在本设置页打开时自动刷新：进入本页立刻刷一次，之后按下面的间隔重复；离开本页就停，不自动请求站点。输入区选中 AgentRouter 模型时，模型选择器左侧的余额也可以点一下单独刷新。'),
           h('div', { style: S.row },
@@ -2305,10 +2386,12 @@ window.__ModuleLoader__.load({
                 onChange: (event) => { setModelMinutes(event.target.value); setDirty(true) },
               }))),
           h('p', { style: { ...S.sectionHint, margin: 0 } },
-            `模型目录由 Host 的定时器每 ${state.settings?.modelRefreshMinutes ?? 300} 分钟刷新一次，设置页关着也会刷；最后一次同步于 ${state.modelsAt !== null ? relativeTime(state.modelsAt) : '从未'}。`)),
+            `模型目录由 Host 的定时器每 ${state.settings?.modelRefreshMinutes ?? 300} 分钟刷新一次，设置页关着也会刷；最后一次同步于 ${state.modelsAt !== null ? relativeTime(state.modelsAt) : '从未'}。`))
+          : null,
 
-        // 开关
-        h('div', { style: S.section },
+        // ── 账号池 tab：开关 ───────────────────────────────────
+        activeTab === 'pool'
+          ? h('div', { style: S.section, 'data-section': 'switches' },
           h('div', { style: S.sectionHead },
             h('span', { style: S.sectionTitle }, '开关'),
             h(Badge, null, '修改后立即生效')),
@@ -2329,10 +2412,12 @@ window.__ModuleLoader__.load({
             }),
             '启用模型供应商：把 AgentRouter 接进 DSH 的模型选择'),
           h('p', { style: { ...S.sectionHint, margin: 0 } },
-            '暂停自动签到不影响手动签到；停用模型供应商后插件只做签到，已经拿到的模型 Key 不受影响。')),
+            '暂停自动签到不影响手动签到；停用模型供应商后插件只做签到，已经拿到的模型 Key 不受影响。'))
+          : null,
 
-        // 只读信息：基础配置与高级诊断合并到同一张表里。
-        h('div', { style: S.section, 'data-section': 'current-config' },
+        // ── 诊断 tab：只读信息（基础配置与高级诊断合并到同一张表里）──
+        activeTab === 'diagnostics'
+          ? h('div', { style: S.section, 'data-section': 'current-config' },
           h('div', { style: S.sectionHead },
             h('span', { style: S.sectionTitle }, '当前配置'),
             h('div', { style: { marginLeft: 'auto' } },
@@ -2388,8 +2473,9 @@ window.__ModuleLoader__.load({
                 ? h('tr', null,
                   h('td', { style: S.th }, '失败自动重试'),
                   h('td', { style: S.td },
-                    `最多 ${state.provider.retry.retries} 次（共 ${state.provider.retry.attempts} 次尝试）；`,
-                    `间隔从 ${state.provider.retry.baseMs}ms 起翻倍，上限 ${state.provider.retry.maxDelayMs}ms`))
+                    state.provider.retry.retries === 0
+                      ? '不自动重试（每次请求只尝试 1 次）'
+                      : `最多 ${state.provider.retry.retries} 次（共 ${state.provider.retry.attempts} 次尝试）；间隔从 ${state.provider.retry.baseMs}ms 起翻倍，上限 ${state.provider.retry.maxDelayMs}ms`))
                 : null,
               showAdvanced
                 ? h('tr', null,
@@ -2398,7 +2484,8 @@ window.__ModuleLoader__.load({
                     state.provider.stats === null
                       ? '转发端点未启动'
                       : `请求 ${state.provider.stats.requests} 次 · 触发重试 ${state.provider.stats.retries} 次 · 重试后仍失败 ${state.provider.stats.exhausted} 次`))
-                : null))),
+                : null)))
+          : null),
 
         accountModal !== null
           ? h('div', {

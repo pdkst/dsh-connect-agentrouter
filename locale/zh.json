@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "AgentRouter 连接器",
-    "description": "用账号池登录 AgentRouter 领取每日额度，自动获取模型 Key 并把它接进 DSH 的模型选择；模型请求失败会自动重试 5 次。"
+    "description": "用账号池登录 AgentRouter 领取每日额度，自动获取模型 Key 并把它接进 DSH 的模型选择；模型请求失败会自动重试（默认 5 次，设置页可在 0–20 之间调整）。"
   }
 }
