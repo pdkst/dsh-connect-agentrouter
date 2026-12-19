@@ -20,6 +20,14 @@ Bring [AgentRouter](https://agentrouter.org) into DeepSeek Harness: **daily cred
 
 ## Install
 
+Install from [npm](https://www.npmjs.com/package/dsh-connect-agentrouter) (requires DSH `0.3.0-rc.1` or later within `0.3.x`):
+
+```bash
+dsh plugin add dsh-connect-agentrouter
+```
+
+For local development you can also link a checkout directly:
+
 ```bash
 dsh plugin add /path/to/dsh-connect-agentrouter
 ```

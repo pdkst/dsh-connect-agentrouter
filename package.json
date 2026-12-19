@@ -1,7 +1,6 @@
 {
   "name": "dsh-connect-agentrouter",
   "version": "0.1.0",
-  "private": true,
   "description": "把 AgentRouter（agentrouter.org）接进 DSH：登录领取每日额度、自动获取模型 Key，并把它注册成 DSH 的 LLM 供应商（模型请求失败自动重试，次数可配置，默认 5 次）。",
   "author": "pdkst.zhang",
   "license": "MIT",

@@ -20,6 +20,14 @@
 
 ## 安装
 
+从 [npm](https://www.npmjs.com/package/dsh-connect-agentrouter) 安装（需要 DSH `0.3.0-rc.1` 及以上、`0.3.x` 版本）：
+
+```bash
+dsh plugin add dsh-connect-agentrouter
+```
+
+本地开发时也可以直接链接仓库目录：
+
 ```bash
 # 本地目录安装（把路径换成你的实际位置）
 dsh plugin add /path/to/dsh-connect-agentrouter
