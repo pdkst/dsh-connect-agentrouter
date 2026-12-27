@@ -20,7 +20,7 @@
 
 ## 安装
 
-从 [npm](https://www.npmjs.com/package/dsh-connect-agentrouter) 安装（需要 DSH `0.3.0-rc.1` 及以上、`0.3.x` 版本）：
+从 [npm](https://www.npmjs.com/package/dsh-connect-agentrouter) 安装（需要 DSH `0.3.0-rc.1` 及以上、`0.3.x` 或 `0.4.x` 版本）：
 
 ```bash
 dsh plugin add dsh-connect-agentrouter
